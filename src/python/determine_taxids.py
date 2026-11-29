@@ -153,6 +153,10 @@ def parse_organism_id_results(organism_results_dir):
     peptonizer_files = list(Path(organism_results_dir).rglob("peptonizer_result.csv"))
     
     for pep_file in peptonizer_files:
+        if (pep_file.parent.name == "data"
+                and pep_file.parent.parent.name.startswith("block_")
+                and pep_file.parent.parent.parent.name == "blocks"):
+            continue
         try:
             raw_file = organism_raw_filename(pep_file)
             if raw_file is None:

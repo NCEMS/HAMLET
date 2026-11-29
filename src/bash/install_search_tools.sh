@@ -5,7 +5,7 @@
 # for the HAMLET annotator pipeline and search_env conda environment
 # 
 # Usage:
-#   ./install_search_tools.sh <conda_env_path> [--all|--search-env]
+#   ./install_search_tools.sh <conda_env_path> [--required|--all]
 #   Example: ./install_search_tools.sh $CONDA_PREFIX
 #            ./install_search_tools.sh $CONDA_PREFIX --all
 # 
@@ -23,6 +23,14 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 CONDA_ENV_PATH="${1:-.}"
 INSTALL_ROOT="${CONDA_ENV_PATH}/opt/search_tools"
 INSTALL_MODE="${2:-}"
+case "$INSTALL_MODE" in
+    ""|--all|--search-env|--required) ;;
+    *) echo "ERROR: Expected --required or --all, got: $INSTALL_MODE" >&2; exit 1 ;;
+esac
+if [[ ! -d "$CONDA_ENV_PATH/bin" ]]; then
+    echo "ERROR: Conda environment bin directory not found: $CONDA_ENV_PATH/bin" >&2
+    exit 1
+fi
 
 echo "=========================================="
 echo "HAMLET annotator Search Tools Installation"
@@ -47,7 +55,8 @@ install_sage() {
     
     echo "--- Installing SAGE v${SAGE_VERSION} ---"
     
-    if [ -f "$SAGE_DIR/sage" ]; then
+    if [ -x "$SAGE_DIR/sage" ]; then
+        ln -sf "$SAGE_DIR/sage" "$CONDA_ENV_PATH/bin/sage" || return 1
         echo "✓ SAGE already installed at $SAGE_DIR/sage"
         return 0
     fi
@@ -64,11 +73,11 @@ install_sage() {
     fi
     
     echo "  Extracting..."
-    tar -xzf "$tmpdir/sage.tar.gz" -C "$SAGE_DIR" --strip-components=1
-    chmod +x "$SAGE_DIR/sage"
+    tar -xzf "$tmpdir/sage.tar.gz" -C "$SAGE_DIR" --strip-components=1 || return 1
+    chmod +x "$SAGE_DIR/sage" || return 1
     
     # Create symlink in conda bin
-    ln -sf "$SAGE_DIR/sage" "$CONDA_ENV_PATH/bin/sage"
+    ln -sf "$SAGE_DIR/sage" "$CONDA_ENV_PATH/bin/sage" || return 1
     
     echo "✓ SAGE installed successfully"
     "$SAGE_DIR/sage" --version 2>/dev/null || true
@@ -86,7 +95,7 @@ install_ptm_shepherd() {
     
     echo "--- Installing PTM-Shepherd v2.0.5 ---"
     
-    if [ -f "$PTMS_JAR" ]; then
+    if [ -s "$PTMS_JAR" ]; then
         echo "✓ PTM-Shepherd already installed at $PTMS_JAR"
         return 0
     fi
@@ -94,12 +103,13 @@ install_ptm_shepherd() {
     mkdir -p "$PTMS_DIR"
     
     echo "  Downloading PTM-Shepherd JAR..."
-    if ! curl -L --fail --progress-bar -o "$PTMS_JAR" "$PTMS_URL"; then
+    if ! curl -L --fail --progress-bar -o "$PTMS_JAR.part" "$PTMS_URL"; then
         echo "✗ Failed to download PTM-Shepherd JAR"
         return 1
     fi
     
-    chmod +r "$PTMS_JAR"
+    test -s "$PTMS_JAR.part" && mv "$PTMS_JAR.part" "$PTMS_JAR" || return 1
+    chmod +r "$PTMS_JAR" || return 1
     ls -lh "$PTMS_JAR"
     echo "✓ PTM-Shepherd installed successfully"
 }
@@ -204,7 +214,8 @@ install_dotnet() {
     
     echo "--- Installing dotnet 8.0 SDK ---"
     
-    if [ -f "$DOTNET_DIR/dotnet" ]; then
+    if [ -x "$DOTNET_DIR/dotnet" ]; then
+        ln -sf "$DOTNET_DIR/dotnet" "$CONDA_ENV_PATH/bin/dotnet" || return 1
         echo "✓ dotnet already installed at $DOTNET_DIR/dotnet"
         "$DOTNET_DIR/dotnet" --version 2>/dev/null || true
         return 0
@@ -230,7 +241,7 @@ install_dotnet() {
     fi
     
     # Create symlink in conda bin
-    ln -sf "$DOTNET_DIR/dotnet" "$CONDA_ENV_PATH/bin/dotnet"
+    ln -sf "$DOTNET_DIR/dotnet" "$CONDA_ENV_PATH/bin/dotnet" || return 1
     
     echo "✓ dotnet installed successfully"
     "$DOTNET_DIR/dotnet" --version 2>/dev/null || true
@@ -253,7 +264,8 @@ install_diann() {
     
     echo "--- Installing DIA-NN v2.2.0 ---"
     
-    if [ -f "$DIANN_DIR/diann" ] || [ -L "$CONDA_ENV_PATH/bin/diann" ]; then
+    if [ -x "$DIANN_DIR/diann" ]; then
+        ln -sf "$DIANN_DIR/diann" "$CONDA_ENV_PATH/bin/diann" || return 1
         echo "✓ DIA-NN already installed"
         ls -lh "$DIANN_DIR" 2>/dev/null | head -3 || true
         return 0
@@ -287,9 +299,9 @@ install_diann() {
     echo "  Extracting..."
     mkdir -p "$tmpdir/diann_unzipped"
     if command -v unzip &>/dev/null; then
-        unzip -q "$tmpdir/diann.zip" -d "$tmpdir/diann_unzipped" || true
+        unzip -q "$tmpdir/diann.zip" -d "$tmpdir/diann_unzipped" || return 1
     else
-        python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$tmpdir/diann.zip" "$tmpdir/diann_unzipped" || true
+        python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$tmpdir/diann.zip" "$tmpdir/diann_unzipped" || return 1
     fi
     
     # Find and extract the main binary
@@ -299,31 +311,33 @@ install_diann() {
     if [ -n "${diann_bin:-}" ]; then
         local diann_parent
         diann_parent="$(dirname "$diann_bin")"
-        cp -a "$diann_parent"/. "$DIANN_DIR"/
+        cp -a "$diann_parent"/. "$DIANN_DIR"/ || return 1
         
         local installed_bin
         installed_bin="$(find "$DIANN_DIR" -maxdepth 1 -type f -name 'diann-*' ! -name '*.dll' ! -name '*.so' | head -1)"
         
         if [ -n "${installed_bin:-}" ]; then
-            chmod +x "$installed_bin" || true
+            chmod +x "$installed_bin" || return 1
             # Create a wrapper script so bundled libgomp is found at runtime
             cat > "$DIANN_DIR/diann" <<WRAPPER
 #!/usr/bin/env bash
 export LD_LIBRARY_PATH="$DIANN_DIR\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
 exec "$installed_bin" "\$@"
 WRAPPER
-            chmod +x "$DIANN_DIR/diann"
-            ln -sf "$DIANN_DIR/diann" "$CONDA_ENV_PATH/bin/diann"
+            chmod +x "$DIANN_DIR/diann" || return 1
+            ln -sf "$DIANN_DIR/diann" "$CONDA_ENV_PATH/bin/diann" || return 1
             echo "✓ DIA-NN installed successfully"
             ls -lh "$DIANN_DIR/diann" 2>/dev/null || true
         else
             echo "⚠ DIA-NN binary found but could not locate executable"
             ls -lh "$DIANN_DIR" 2>/dev/null | head -5 || true
+            return 1
         fi
     else
         echo "⚠ DIA-NN archive extracted but binary not found in expected location"
         echo "  Contents:"
         find "$tmpdir/diann_unzipped" -maxdepth 3 -type f | head -10
+        return 1
     fi
 }
 
@@ -347,8 +361,10 @@ main() {
     fi
     echo ""
     
-    if ! install_fragpipe; then
-        failed_tools+=("Fragpipe/MSFragger")
+    if [[ "$INSTALL_MODE" != "--required" ]]; then
+        if ! install_fragpipe; then
+            failed_tools+=("Fragpipe/MSFragger")
+        fi
     fi
     echo ""
     
@@ -380,7 +396,11 @@ main() {
         echo "  export PATH=\$DOTNET_ROOT:\$SAGE_HOME:\$DIANN_HOME:\$FRAGPIPE_HOME/bin:\$PATH"
         echo ""
         echo "Available commands:"
-        echo "  - sage, ptm_shepherd, fragpipe, msfragger, diann"
+        echo "  - sage, diann, dotnet"
+        echo "  - PTM-Shepherd: java -jar $INSTALL_ROOT/ptmshepherd/ptmshepherd.jar"
+        if [[ "$INSTALL_MODE" != "--required" ]]; then
+            echo "  - fragpipe, msfragger (when bundled)"
+        fi
         return 0
     else
         echo "✗ Failed to install the following tools:"

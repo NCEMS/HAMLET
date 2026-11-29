@@ -43,6 +43,25 @@ DEFAULT_DIANN_MODIFICATIONS = [
 ]
 
 
+# Cluster nodes ship glibc 2.28, which is too old for current DIA-NN linux builds
+# (they require glibc>=2.34/libstdc++ GLIBCXX_3.4.29+). This older, statically-linked-enough
+# build bundled with FragPipe runs fine on those nodes and is used as an automatic fallback.
+FRAGPIPE_DIANN_FALLBACK = os.environ.get(
+    'DIANN_FALLBACK',
+    '/storage/group/epo2/default/ims86/miniconda3/envs/search_env/opt/search_tools/fragpipe/tools/diann/1.8.2_beta_8/linux/diann-1.8.1.8',
+)
+
+
+def _diann_binary_works(path: str) -> bool:
+    """Return True if the DIA-NN binary can actually load/run (not blocked by a glibc/libstdc++ mismatch)."""
+    try:
+        result = subprocess.run([path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    stderr = result.stderr.decode(errors="ignore")
+    return "GLIBC" not in stderr and "GLIBCXX" not in stderr
+
+
 def get_diann_library_cache_dir() -> Path:
     """Get path to cached DIA-NN spectral libraries"""
     base_dir = Path(__file__).parent.parent.parent  # workspace root
@@ -90,19 +109,22 @@ def run_diann(mzml_files: list, fasta_path: str, outdir: str, taxid: str = None,
     # Try to find diann on PATH first, then check specific locations
     import shutil
     diann_bin = shutil.which('diann')
-    
+    if diann_bin is not None and not _diann_binary_works(diann_bin):
+        print(f"WARNING: diann binary at {diann_bin} failed to run (likely glibc/libstdc++ mismatch on this node)")
+        diann_bin = None
+
+    diann_exec = os.environ.get('DIANN_HOME', '/opt/diann')
+    possible_bins = [
+        os.path.join(diann_exec, 'diann'),
+        os.path.join(diann_exec, 'diann-linux'),
+        FRAGPIPE_DIANN_FALLBACK,
+    ]
     if diann_bin is None:
-        # Try known locations
-        diann_exec = os.environ.get('DIANN_HOME', '/opt/diann')
-        possible_bins = [
-            os.path.join(diann_exec, 'diann'),
-            os.path.join(diann_exec, 'diann-linux'),
-        ]
         for bin_path in possible_bins:
-            if os.path.exists(bin_path):
+            if os.path.exists(bin_path) and _diann_binary_works(bin_path):
                 diann_bin = bin_path
                 break
-    
+
     if diann_bin is None or not os.path.exists(diann_bin):
         # DIA-NN not found - log warning and create empty output to allow pipeline to continue
         print(f"WARNING: Could not find DIA-NN executable at {possible_bins}")

@@ -3,17 +3,14 @@ set -euo pipefail
 
 # HAMLET annotator Pipeline - Container-Free Setup
 # This script sets up the complete environment to run the HAMLET annotator pipeline
-# Requirements: Linux, curl or wget
+# Requirements: Linux x86-64, git, curl or wget
 # Usage: bash src/setup.sh
 
 echo "================================"
 echo "HAMLET annotator Pipeline Setup"
 echo "================================"
 
-# API KEYS
-# API KEYS — set these in your shell environment, not here.
-# export OPENAI_API_KEY="sk-..."
-# export LLM_API_KEY="sk-..."
+# Set OPENROUTER_API_KEY in your shell for full/agentic-only runs.
 
 # Configuration
 CONDA_PREFIX="${HOME}/miniconda3"
@@ -29,7 +26,6 @@ PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # ============================================
 RUNASSESSOR_SCRIPT="$PROJECT_ROOT/submodules/runassessor/src/runassessor.py"
 AGENTIC_METADATA_SCRIPT="$PROJECT_ROOT/src/agentic-metadata/main.py"
-AGENTIC_METADATA_BRANCH="feature/hamlet-per-raw-integration"
 if ! command -v git &> /dev/null; then
     echo "ERROR: git is required to initialize HAMLET submodules" >&2
     exit 1
@@ -54,8 +50,8 @@ echo "✓ runAssessor submodule ready"
 echo "✓ Initializing required submodule: MassSpecOrganismID"
 git -C "$PROJECT_ROOT" submodule update --init --recursive submodules/MassSpecOrganismID
 
-echo "✓ Initializing required submodule: agentic-metadata ($AGENTIC_METADATA_BRANCH)"
-if ! git -C "$PROJECT_ROOT" submodule update --init --recursive --remote --checkout src/agentic-metadata; then
+echo "✓ Initializing required submodule: agentic-metadata (pinned revision)"
+if ! git -C "$PROJECT_ROOT" submodule update --init --recursive --checkout src/agentic-metadata; then
     echo "ERROR: Failed to initialize src/agentic-metadata. Sign in to GitHub over HTTPS with an account that can access CompOmics/agentic-metadata, then rerun setup." >&2
     exit 1
 fi
@@ -64,9 +60,9 @@ if [[ ! -f "$AGENTIC_METADATA_SCRIPT" ]]; then
     exit 1
 fi
 AGENTIC_METADATA_HEAD="$(git -C "$PROJECT_ROOT/src/agentic-metadata" rev-parse HEAD)"
-AGENTIC_METADATA_REMOTE_HEAD="$(git -C "$PROJECT_ROOT/src/agentic-metadata" rev-parse "origin/$AGENTIC_METADATA_BRANCH")"
-if [[ "$AGENTIC_METADATA_HEAD" != "$AGENTIC_METADATA_REMOTE_HEAD" ]]; then
-    echo "ERROR: agentic-metadata is at $AGENTIC_METADATA_HEAD, not origin/$AGENTIC_METADATA_BRANCH ($AGENTIC_METADATA_REMOTE_HEAD)" >&2
+AGENTIC_METADATA_PIN="$(git -C "$PROJECT_ROOT" rev-parse HEAD:src/agentic-metadata)"
+if [[ "$AGENTIC_METADATA_HEAD" != "$AGENTIC_METADATA_PIN" ]]; then
+    echo "ERROR: agentic-metadata is at $AGENTIC_METADATA_HEAD, not HAMLET's pinned revision ($AGENTIC_METADATA_PIN)" >&2
     exit 1
 fi
 echo "✓ agentic-metadata submodule ready at $AGENTIC_METADATA_HEAD"
@@ -85,7 +81,7 @@ else
     
     # Download Miniconda
     if command -v curl &> /dev/null; then
-        curl -L "$MINICONDA_URL" -o "$INSTALLER_PATH"
+        curl --fail -L "$MINICONDA_URL" -o "$INSTALLER_PATH"
     elif command -v wget &> /dev/null; then
         wget -O "$INSTALLER_PATH" "$MINICONDA_URL"
     else
@@ -146,35 +142,29 @@ git -C "$PROJECT_ROOT/submodules/MassSpecOrganismID" submodule update --init --r
 conda run -n meti_env --no-capture-output python "$PROJECT_ROOT/src/python/install_organism_id.py" \
     --submodule "$PROJECT_ROOT/submodules/MassSpecOrganismID"
 
+for env_name in meti_env search_env cascadia_env casanovo_env; do
+    conda run -n "$env_name" --no-capture-output python -m pip check
+done
+
 # ============================================
 # Step 4: Install Search Tools
 # ============================================
 echo ""
-echo "✓ Installing search tools (SAGE, PTM-Shepherd, Fragpipe/MSFragger, DIA-NN)..."
+echo "✓ Installing required search tools (SAGE, PTM-Shepherd, DIA-NN)..."
 
 # Install search tools in search_env
 SEARCH_ENV_PATH="$(conda run -n search_env python -c 'import sys; print(sys.prefix)')"
 echo ""
 echo "Installing search tools in search_env..."
-if ! bash "$PROJECT_ROOT/src/bash/install_search_tools.sh" "$SEARCH_ENV_PATH"; then
-    echo ""
-    echo "⚠ Warning: Some search tools failed to install in search_env."
-    echo "  This may be OK if you don't need those specific tools."
-    echo "  See README.md for manual installation instructions."
-    echo ""
-fi
+conda run -n search_env --no-capture-output \
+    bash "$PROJECT_ROOT/src/bash/install_search_tools.sh" "$SEARCH_ENV_PATH" --required
 
 # Also install in meti_env for backwards compatibility
 METI_ENV_PATH="$(conda run -n meti_env python -c 'import sys; print(sys.prefix)')"
 echo ""
 echo "Installing search tools in meti_env for backwards compatibility..."
-if ! bash "$PROJECT_ROOT/src/bash/install_search_tools.sh" "$METI_ENV_PATH"; then
-    echo ""
-    echo "⚠ Warning: Some search tools failed to install in meti_env."
-    echo "  This may be OK if you don't need those specific tools."
-    echo "  See README.md for manual installation instructions."
-    echo ""
-fi
+conda run -n meti_env --no-capture-output \
+    bash "$PROJECT_ROOT/src/bash/install_search_tools.sh" "$METI_ENV_PATH" --required
 
 # ============================================
 # Step 5: Check Cascadia Model
@@ -204,9 +194,9 @@ else
     echo "  ${PROJECT_ROOT}/assets/cascadia.ckpt"
     echo ""
 
-    pip install gdown
     echo "Attempting to download Cascadia model with gdown..."
-    gdown "1G4lkGajGtFEz0dzbrovla6LJ5EUyx8hP" -O "${PROJECT_ROOT}/assets/cascadia.ckpt" || {
+    conda run -n meti_env --no-capture-output \
+        gdown "1G4lkGajGtFEz0dzbrovla6LJ5EUyx8hP" -O "${PROJECT_ROOT}/assets/cascadia.ckpt" || {
         echo ""
         echo "ERROR: Failed to download Cascadia model with gdown."
         echo "Please download manually from the link above and place it in ${PROJECT_ROOT}/assets/"
@@ -238,11 +228,11 @@ else
         echo "✓ NCBI taxonomy database downloaded successfully"
     else
         echo ""
-        echo "⚠ Warning: Failed to download NCBI taxonomy database"
-        echo "  The pipeline will still work but organism identification will be less accurate"
-        echo "  You can download manually later with:"
+        echo "ERROR: Failed to download required NCBI taxonomy database" >&2
+        echo "  Retry manually with:"
         echo "  bash src/bash/download_ncbi_taxonomy.sh"
         echo ""
+        exit 1
     fi
 fi
 
@@ -367,30 +357,44 @@ fi
 # Step 8: Final Checks & Instructions
 # ============================================
 echo ""
+echo "Checking runtime imports and required tools..."
+conda run -n meti_env --no-capture-output python -c \
+    "import dateutil, lxml, matplotlib, networkx, numpy, openai, pandas, peptonizer, pypdf, requests, requests_cache, scipy, yaml, zstandard; from pyteomics import mzml; import deepeval"
+conda run -n meti_env --no-capture-output bash -c \
+    'set -e; for tool in ThermoRawFileParser aria2c wget curl jq snakemake nextflow gdown globus; do command -v "$tool"; done'
+conda run -n search_env --no-capture-output python -c \
+    "import numpy, pandas, pyarrow, requests"
+conda run -n search_env --no-capture-output bash -c \
+    'set -e; for tool in sage diann java dotnet; do command -v "$tool"; done; test -s "$CONDA_PREFIX/opt/search_tools/ptmshepherd/ptmshepherd.jar"'
+conda run -n casanovo_env --no-capture-output casanovo --help
+conda run -n cascadia_env --no-capture-output python \
+    "$PROJECT_ROOT/submodules/MassSpecOrganismID/src/cascadia_wrapper.py" --help
+
+echo ""
 echo "✓ Setup complete!"
 echo ""
 echo "Installed environments:"
-echo "  - search_env      (SAGE, PTM-Shepherd, Fragpipe/MSFragger, DIA-NN, Nextflow)"
+echo "  - search_env      (SAGE, PTM-Shepherd JAR, DIA-NN, Nextflow)"
 echo "  - meti_env        (core analysis tools + Nextflow)"
 echo "  - cascadia_env    (DIA peptide identification)"
 echo "  - casanovo_env    (DDA de novo sequencing)"
 echo ""
 echo "Available search tools (in search_env or meti_env):"
 echo "  - sage            (SAGE)"
-echo "  - ptm_shepherd    (PTM-Shepherd)"
-echo "  - fragpipe        (Fragpipe)"
-echo "  - msfragger       (MSFragger)"
+echo "  - PTM-Shepherd    (JAR under opt/search_tools/ptmshepherd; run with java -jar)"
 echo "  - diann           (DIA-NN)"
 echo ""
 echo "Next steps:"
 echo "  1. Activate search_env: conda activate search_env"
-echo "  2. Verify installations: sage --version && fragpipe --help && diann --help"
+echo "  2. Verify installations: command -v sage diann java && sage --version"
+echo "  3. Optional FragPipe/MSFragger: bash src/bash/install_search_tools.sh \"$SEARCH_ENV_PATH\" --all"
 echo ""
 echo "For pipeline execution:"
 echo "  1. Activate environment: conda activate meti_env"
-echo "  2. (Optional) Set search tool environment variables:"
-echo "     source <(conda run -n search_env env | grep -E 'SAGE_|PTMSHEPHERD_|FRAGPIPE_|DIANN_|DOTNET_')"
-echo "  3. Run pipeline: nextflow run main.nf --pxd PXD003539 -resume"
+echo "  2. For full/agentic-only runs, export OPENROUTER_API_KEY."
+echo "  3. Run pipeline: nextflow run main.nf --pxd PXD003539 --mode full --conda_base \"$CONDA_PREFIX\" -resume"
+echo "     CPU-only analysis: add --num_gpus 0."
+echo "     Modes: full, 'runassessor only', 'organism only', 'search only', 'agentic only'."
 echo ""
 echo "For more information, see:"
 echo "  - README.md - Project overview & setup guide"

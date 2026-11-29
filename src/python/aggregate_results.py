@@ -614,6 +614,7 @@ def aggregate_results(pxd_id, pxd_dir, organism_dir, sage_results_dir, llm_resul
         "PTM-shepherd_open_search": None,
         "PTM-shepherd_closed_search": None,
         "Search_and_modification_results": None,
+        "search_execution_status": None,
         "modification_site_fractions": None,
         "pride_metadata": None,
         "taxid_warnings": None,
@@ -652,6 +653,23 @@ def aggregate_results(pxd_id, pxd_dir, organism_dir, sage_results_dir, llm_resul
         aggregated_results["PTM-shepherd_open_search"] = sage_results.get("PTM-shepherd_open_search")
         aggregated_results["PTM-shepherd_closed_search"] = sage_results.get("PTM-shepherd_closed_search")
         aggregated_results["Search_and_modification_results"] = sage_results.get("Search_and_modification_results")
+
+    # Load the search stage's own execution status (success/failed/skipped), written
+    # by the 'search' Nextflow process regardless of whether it produced usable SAGE
+    # output. This lets aggregate_results always record *why* search data is missing
+    # (e.g. "terminated_due_to_inactivity", "skipped"/"no_taxid_found", "nonzero_exit")
+    # instead of the pxd silently disappearing from the pipeline with no explanation.
+    if existing is None or mode in ("full", "search_only"):
+        search_status_path = os.path.join(sage_results_dir, "search_status.json") if sage_results_dir and sage_results_dir != "/dev/null" else None
+        if search_status_path and os.path.isfile(search_status_path):
+            try:
+                with open(search_status_path) as handle:
+                    aggregated_results["search_execution_status"] = json.load(handle)
+            except Exception as e:
+                print(f"Warning: Could not load search_status.json from {search_status_path}: {e}")
+                aggregated_results["search_execution_status"] = {"status": "unknown", "reason": f"failed_to_parse_search_status_json: {e}"}
+        elif sage_results_dir in (None, "/dev/null") or not os.path.isdir(sage_results_dir):
+            aggregated_results["search_execution_status"] = {"status": "failed", "reason": "no_search_output_directory"}
     
     # Load LLM extraction results
     print("Loading LLM extracted metadata...")
@@ -766,6 +784,7 @@ def aggregate_results(pxd_id, pxd_dir, organism_dir, sage_results_dir, llm_resul
         "ptm_shepherd_open_search_found": aggregated_results["PTM-shepherd_open_search"] is not None,
         "ptm_shepherd_closed_search_found": aggregated_results["PTM-shepherd_closed_search"] is not None,
         "sage_results_found": aggregated_results["Search_and_modification_results"] is not None,
+        "search_status": (aggregated_results.get("search_execution_status") or {}).get("status"),
         "modification_site_fractions_found": aggregated_results.get("modification_site_fractions") is not None,
         "llm_metadata_found": aggregated_results.get("llm_extracted_metadata") is not None,
         "pride_metadata_found": aggregated_results["pride_metadata"] is not None,
