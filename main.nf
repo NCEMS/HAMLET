@@ -127,6 +127,7 @@ PIPELINE PARAMS (this workflow)
                                           default: local Globus Connect Personal collection
         --globus_destination_base <path>  Collection path corresponding to central_mzml_dir
         --use_aria2c true|false           Default: true
+        --use_wget true|false             Use wget instead of aria2c (default: false)
         --aria2c_threads <N>              Default: 16 (profile-dependent)
         --stage_manifest <path>           Default: results/pipeline_stage_manifest.json
             Manifest with per-PXD, per-stage Availability/Complete/key_outputs.
@@ -227,6 +228,10 @@ workflow {
     if( doHelp ) {
         printPipelineHelp()
         System.exit(0)
+    }
+
+    if (params.use_wget && params.globus) {
+        error "--use_wget cannot be combined with --globus"
     }
 
     def acqType = normalizeAcquisitionType(params.acquisition_type)
@@ -518,6 +523,15 @@ workflow {
     if (!emptyTaxidWarnings.exists()) {
         emptyTaxidWarnings.text = '{"warnings": []}\n'
     }
+    // Defensive fallback for aggregate_input_ch's join below (defense-in-depth):
+    // the 'search' process is designed to always emit a "search" output directory
+    // containing search_status.json (see process search), but if Nextflow ever fails
+    // to schedule/emit it for a pxd (e.g. a killed task before its EXIT trap runs),
+    // remainder:true + this fallback prevents that pxd from being silently dropped
+    // from aggregate_results, consistent with the failedOrganismDir pattern above.
+    def failedSearchDir = file("${baseDir}/work/failed_search")
+    failedSearchDir.mkdirs()
+    failedSearchDir.resolve("search_status.json").text = '{"status":"execution_failed","reason":"no_nextflow_search_output"}'
 
     if( runSearch ) {
         // Determine taxids for each raw file from organism_id, LLM, and PRIDE metadata
@@ -563,10 +577,10 @@ workflow {
     // Build the aggregate input from the per-PXD context plus the two process outputs that
     // become available after taxid selection.
     aggregate_input_ch = taxid_context_split.for_aggregate
-        .join(search_results_ch, by: 0)
+        .join(search_results_ch, by: 0, remainder: true)
         .join(taxid_warnings_ch, by: 0)
         .map { pxd, fetched_dir, organism_results, llm_results, search_results, taxid_warnings ->
-            tuple(pxd, fetched_dir, organism_results, search_results, llm_results, taxid_warnings)
+            tuple(pxd, fetched_dir, organism_results, search_results ?: failedSearchDir, llm_results, taxid_warnings)
         }
 
     // Run aggregation after all per-PXD inputs are available.
@@ -830,18 +844,23 @@ process fetch_pxd {
     publishDir "${params.outdir}/${pxd}/runAssessor", mode: 'copy', overwrite: true,
         saveAs: { name -> name == 'study_metadata.json' ? name : null }
     
-    // Allow pipeline to continue if a specific PXD fails to download
-    errorStrategy 'ignore'
+    // FATAL: unsuccessful data retrieval means nothing downstream can run
+    // meaningfully for this pxd. Fail the whole task (nonzero exit code) instead
+    // of silently continuing, so the failure is visible at the SLURM/array level
+    // rather than being swallowed and producing a clean-looking "success" with no
+    // results. See reports/aggregated_results_failure_investigation_20261125.md.
+    errorStrategy 'terminate'
 
     input:
     val pxd
 
     output:
-    tuple val(pxd), path("${pxd}"), optional: true
-    path("study_metadata.json"), optional: true
+    tuple val(pxd), path("${pxd}")
+    path("study_metadata.json")
 
     script:
-    def aria2c_args = params.use_aria2c ? "--use_aria2c --aria2c_threads ${params.aria2c_threads}" : ""
+    def download_args = params.use_wget ? "--use_wget" :
+        (params.use_aria2c ? "--use_aria2c --aria2c_threads ${params.aria2c_threads}" : "")
     def manifest_max_raw_files = params.max_raw_files ?: 0
     def globus_destination_base = params.globus_destination_base ?: params.central_mzml_dir
     def globus_args = params.globus ? "--globus --globus_source_collection ${params.globus_source_collection} --globus_destination_base ${globus_destination_base}" : ""
@@ -861,7 +880,7 @@ process fetch_pxd {
         --max_raw_files ${manifest_max_raw_files} \
         ${globus_args} \
         ${globus_destination_arg} \
-        ${aria2c_args}
+        ${download_args}
     """
 }
 
@@ -1153,6 +1172,11 @@ process search {
 
     cache 'deep'
 
+    // RECOVERABLE: search failures/stalls (e.g. SAGE/PTM-Shepherd errors, or the
+    // inactivity watchdog below) are handled *inside* the script, which always
+    // writes search/search_status.json and exits 0. errorStrategy 'ignore' here
+    // is only a last-resort safety net in case the wrapper itself is killed
+    // before the EXIT trap can run (e.g. SIGKILL from the scheduler/OOM killer).
     errorStrategy 'ignore'
 
     input:
@@ -1183,6 +1207,31 @@ process search {
     mkdir -p search
     mkdir -p .cache/tmp .cache/mpl
     export TMPDIR=\$PWD/.cache/tmp TMP=\$PWD/.cache/tmp TEMP=\$PWD/.cache/tmp MPLCONFIGDIR=\$PWD/.cache/mpl
+    # Unbuffer search_orchestrator.py's own stdout so .command.log reflects
+    # per-file progress in near-real-time for human debugging. Note this does
+    # NOT help the watchdog itself: SAGE/PTM-Shepherd/DIA-NN are invoked via
+    # subprocess.run(capture_output=True), which fully buffers *their* stdout
+    # in memory until each call returns regardless of this setting -- hence
+    # the watchdog below keys off file activity, not logs.
+    export PYTHONUNBUFFERED=1
+
+    # Setup trap to ensure the declared 'search' output and a status file always
+    # exist even if this task is interrupted (SIGTERM/SIGKILL on timeout/OOM).
+    # Without this, a failed/killed search produces NO output, which (combined
+    # with a non-remainder join on search_results_ch) silently drops this pxd
+    # out of aggregate_results entirely -- the root cause of missing
+    # {pxd}_aggregated_results.json files. See
+    # reports/aggregated_results_failure_investigation_20261125.md.
+    cleanup_handler() {
+        if [ ! -d "search" ]; then
+            mkdir -p search
+        fi
+        if [ ! -f "search/search_status.json" ]; then
+            echo '{"status":"interrupted_or_wrapper_failure","reason":"search did not write a status file"}' > search/search_status.json
+        fi
+        echo "TRAP: Ensured search/search_status.json exists"
+    }
+    trap cleanup_handler EXIT SIGTERM
 
     # Extract labeling from detected_params.json
     DETECTED_LABELING=\$(conda run -p ${params.search_env_path} python3 -c "
@@ -1203,11 +1252,50 @@ with open('${taxid_mapping}') as f:
         print('0')
 ")
 
-    # If no taxid found, skip
+    # If no taxid found, skip (recoverable, not a failure)
     if [ "\$TAXID" = "0" ] || [ -z "\$TAXID" ]; then
         echo "No taxids found in mapping" > search/skipped.txt
+        echo '{"status":"skipped","reason":"no_taxid_found"}' > search/search_status.json
         exit 0
     fi
+
+    # --- Inactivity watchdog ---
+    # Investigation (reports/aggregated_results_failure_investigation_20261125.md
+    # follow-up) found that search_orchestrator.py's own event log (events.jsonl)
+    # is written at only ~5 call sites total (process_start/skip/step), not a
+    # per-file heartbeat, and every SAGE/PTM-Shepherd/DIA-NN subprocess is run via
+    # subprocess.run(capture_output=True), which fully buffers that tool's stdout
+    # in memory until the call returns -- so neither events.jsonl nor .command.log
+    # gives a reliable continuous progress signal during a single SAGE/PTM-Shepherd
+    # invocation. What IS reliable: pass 1 (open search) loops per-mzML-file and
+    # writes a real output directory/files under search/ once each file finishes,
+    # the same per-file-completion signal that correctly reflects organism_id's
+    # (Casanovo) progress. To also avoid false positives while a single large file
+    # is still being searched (no new file yet, but genuinely busy), the watchdog
+    # ALSO tracks the search process tree's cumulative CPU time: as long as either
+    # (a) a file under search/ changed, or (b) CPU time increased, the search is
+    # not considered idle. Only sustained inactivity on BOTH signals for
+    # search_inactivity_timeout_minutes is treated as a stall (as happened to
+    # organism_id for PXD059930, which ran ~24h past its configured 6h time limit
+    # while still legitimately processing files -- see follow-up report). This is
+    # an inactivity-based timeout, not a fixed total-runtime cap.
+    SEARCH_INACTIVITY_TIMEOUT_MINUTES=${params.search_inactivity_timeout_minutes}
+    SEARCH_CHECK_INTERVAL_SECONDS=${params.search_watchdog_check_interval_seconds}
+
+    get_tree_cpu_seconds() {
+        local root_pid="\$1"
+        local pids="\$root_pid"
+        local frontier="\$root_pid"
+        while [ -n "\$frontier" ]; do
+            frontier=\$(pgrep -P \$(echo "\$frontier" | tr '\n' ' ') 2>/dev/null)
+            if [ -n "\$frontier" ]; then
+                pids="\$pids
+\$frontier"
+            fi
+        done
+        ps -o time= -p \$(echo "\$pids" | tr '\n' ',' | sed 's/,\$//') 2>/dev/null \
+            | awk -F'[:-]' '{ n=NF; s=\$n; m=\$(n-1); h=(n>=3)?\$(n-2):0; d=(n>=4)?\$(n-3):0; total += d*86400 + h*3600 + m*60 + s } END { print total+0 }'
+    }
 
     conda run -p ${params.search_env_path} python ${baseDir}/src/python/search_orchestrator.py \\
         --mzml_dir ${fetched_dir} \\
@@ -1221,15 +1309,75 @@ with open('${taxid_mapping}') as f:
         --high_confidence_q_threshold ${params.high_confidence_q_threshold} \\
         --min_high_confidence_peptides ${params.min_high_confidence_peptides} \\
         --pxd ${pxd} \\
-        --log_file search/events.jsonl || exit 1
+        --log_file search/events.jsonl &
+    SEARCH_PID=\$!
 
-    ${params.meti_env_path}/bin/python ${baseDir}/src/python/stage_manifest.py mark-complete \
-        --manifest ${stageManifestPath} \
-        --base_dir ${baseDir} \
-        --outdir ${params.outdir} \
-        --central_dir ${params.central_mzml_dir} \
-        --pxd ${pxd} \
-        --stage search || true
+    SEARCH_EXIT_CODE=0
+    LAST_ACTIVITY=\$(date +%s)
+    LAST_CPU_SECONDS=\$(get_tree_cpu_seconds "\$SEARCH_PID")
+    while kill -0 "\$SEARCH_PID" 2>/dev/null; do
+        sleep "\$SEARCH_CHECK_INTERVAL_SECONDS"
+        NOW=\$(date +%s)
+        ACTIVITY_DETECTED=0
+
+        LATEST_MTIME=\$(find search -type f -printf '%T@\\n' 2>/dev/null | sort -n | tail -1)
+        if [ -n "\$LATEST_MTIME" ]; then
+            LATEST_MTIME_INT=\${LATEST_MTIME%.*}
+            if [ "\$LATEST_MTIME_INT" -gt "\$LAST_ACTIVITY" ]; then
+                LAST_ACTIVITY=\$LATEST_MTIME_INT
+                ACTIVITY_DETECTED=1
+            fi
+        fi
+
+        CURRENT_CPU_SECONDS=\$(get_tree_cpu_seconds "\$SEARCH_PID")
+        if [ -n "\$CURRENT_CPU_SECONDS" ] && [ "\$CURRENT_CPU_SECONDS" -gt "\$LAST_CPU_SECONDS" ]; then
+            LAST_CPU_SECONDS=\$CURRENT_CPU_SECONDS
+            LAST_ACTIVITY=\$NOW
+            ACTIVITY_DETECTED=1
+        fi
+
+        IDLE_MINUTES=\$(( (NOW - LAST_ACTIVITY) / 60 ))
+        if [ "\$IDLE_MINUTES" -ge "\$SEARCH_INACTIVITY_TIMEOUT_MINUTES" ]; then
+            echo "WARNING: No file activity under search/ and no CPU progress for \${IDLE_MINUTES} min (limit \${SEARCH_INACTIVITY_TIMEOUT_MINUTES}); terminating stalled search (pid \$SEARCH_PID) for ${pxd}" >&2
+            kill -TERM "\$SEARCH_PID" 2>/dev/null || true
+            sleep 15
+            kill -KILL "\$SEARCH_PID" 2>/dev/null || true
+            printf '{"status":"failed","reason":"terminated_due_to_inactivity","idle_minutes":%s,"inactivity_timeout_minutes":%s}' "\$IDLE_MINUTES" "\$SEARCH_INACTIVITY_TIMEOUT_MINUTES" > search/search_status.json
+            SEARCH_EXIT_CODE=124
+            break
+        fi
+    done
+
+    if [ "\$SEARCH_EXIT_CODE" -eq 0 ]; then
+        wait "\$SEARCH_PID"
+        SEARCH_EXIT_CODE=\$?
+    fi
+
+    if [ ! -f search/search_status.json ]; then
+        if [ "\$SEARCH_EXIT_CODE" -eq 0 ]; then
+            echo '{"status":"success"}' > search/search_status.json
+        else
+            printf '{"status":"failed","reason":"nonzero_exit","exit_code":%s}' "\$SEARCH_EXIT_CODE" > search/search_status.json
+        fi
+    fi
+
+    if [ "\$SEARCH_EXIT_CODE" -eq 0 ]; then
+        ${params.meti_env_path}/bin/python ${baseDir}/src/python/stage_manifest.py mark-complete \
+            --manifest ${stageManifestPath} \
+            --base_dir ${baseDir} \
+            --outdir ${params.outdir} \
+            --central_dir ${params.central_mzml_dir} \
+            --pxd ${pxd} \
+            --stage search || true
+    else
+        echo "search failed or was terminated for ${pxd} (exit code \$SEARCH_EXIT_CODE); recorded as a recoverable failure in search/search_status.json. Stage NOT marked complete so a rerun can retry." >&2
+    fi
+
+    # Always succeed at the Nextflow task level: search failures/stalls are
+    # recoverable and recorded in search/search_status.json, which
+    # aggregate_results.py reads to mark this pxd's search section as
+    # failed/skipped rather than dropping the pxd from the pipeline entirely.
+    exit 0
     """
 }
 
@@ -1306,44 +1454,6 @@ process aggregate_results {
         --central_dir ${params.central_mzml_dir} \
         --pxd ${pxd} \
         --stage aggregate_results || true
-    """
-}
-
-/* -----------------------
- * PROCESS: create_minimal_aggregated_results
- * --------------------- */
-process create_minimal_aggregated_results {
-
-    tag "minimal-agg-${pxd}"
-
-    publishDir "${params.outdir}/${pxd}", mode: 'copy', overwrite: true
-
-    cache false
-
-    errorStrategy 'finish'
-
-    input:
-    tuple val(pxd), path(fetched_dir, stageAs: "fetched/*"), path(study_metadata), path(detected_dir, stageAs: "detected/*")
-
-    output:
-    tuple val(pxd), path("${pxd}_aggregated_results.json")
-
-    script:
-    """
-    # Initialize conda
-    ${params.conda_init}
-
-    # detected_dir is a directory from determine_acquisition_params, extract the JSON
-    detected_params_json=\$(find detected -name 'detected_params.json' -type f | head -1)
-
-    python ${baseDir}/src/python/create_minimal_aggregated_results.py \\
-        --pxd ${pxd} \\
-        --fetched_dir fetched \\
-        --study_metadata ${study_metadata} \\
-        --detected_params "\$detected_params_json" \\
-        --output ${pxd}_aggregated_results.json
-
-    ls -lh ${pxd}_aggregated_results.json
     """
 }
 

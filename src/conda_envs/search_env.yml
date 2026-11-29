@@ -6,17 +6,19 @@ channels:
 
 dependencies:
   # Core Python
-  - python>=3.10
+  - python>=3.10,<3.13
   - pip
   
   # Java runtime for PTM-Shepherd and Fragpipe
   - openjdk=17
+  - dotnet-runtime=8.0
   
   # Search tools available via conda
   - bioconda::sage-proteomics            # SAGE proteomics search engine (not SageMath)
   - nextflow                             # Workflow engine
   - pandas                               # Data processing for search result parsing
-  - requests
+  - numpy                                # Imported by SAGE.py
+  - requests>=2.28.0                      # UniProt downloads in SAGE.py and DiaNN.py
   - pyarrow                              # Parquet format support for DIA-NN results conversion
   
   # Database and conversion tools
@@ -28,5 +30,4 @@ dependencies:
   - wget>=1.20.0
 
   # Parquet handling for search result post-processing
-  - pyarrow                              # Parquet format support
   - fastparquet

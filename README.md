@@ -297,6 +297,93 @@ nextflow run main.nf \
   -resume
 ```
 
+### Bulk pre-fetch & convert (standalone, outside Nextflow)
+
+`src/python/bulk_prefetch_mzml.py` downloads and converts RAW→mzML for a batch of
+PXDs ahead of time, independent of any Nextflow run. It reuses the same
+fetch/convert/validate logic as `fetch_pxd` (via `FetchPXD.py`), so the resulting
+`<dest-dir>/<PXD>/*.mzML` + `fetch_inventory.json` files are recognized by the
+pipeline as already-fetched when later run with `--central_mzml_dir`. This is
+useful for staging large batches of downloads on a CPU/network-bound node while
+GPU nodes are busy, so the full pipeline can start immediately once data lands.
+
+```bash
+python src/python/bulk_prefetch_mzml.py \
+  --pxd-list assets/pxd_lists/my_batch.txt \
+  --dest-dir /scratch/ims86/my_batch \
+  --max-raw-files 25 \
+  --concurrency 10 \
+  --use-aria2c \
+  --aria2c-threads 4 \
+  --summary-json /scratch/ims86/my_batch/summary.json
+```
+
+Key arguments:
+
+| Argument | Purpose |
+|---|---|
+| `--pxd-list` | Text file, one PXD accession per line (`#`-prefixed lines ignored) |
+| `--dest-dir` | Root output dir; populated as `<dest-dir>/<PXD>/*.mzML` |
+| `--max-raw-files` | Optional per-PXD cap on number of RAW files downloaded |
+| `--concurrency` | Files downloaded/converted in parallel per PXD (default: 10) |
+| `--use-aria2c` / `--use-globus` | Transfer mechanism (aria2c/wget, or Globus) |
+| `--aria2c-threads` | Connections/segments per aria2c download |
+| `--summary-json` | Optional path to write a JSON summary of results |
+
+**Example: slurm job to download a batch (`slurm/prefetch_test100_PXD059080.slurm`)**
+```bash
+#!/bin/bash
+#SBATCH --job-name=prefetch_test100
+#SBATCH --partition=standard
+#SBATCH --cpus-per-task=10
+#SBATCH --mem=32G
+#SBATCH --time=48:00:00
+#SBATCH --output=slurm/logs/%x_%j.log
+
+HAMLET=/path/to/HAMLET
+PXD_LIST="$HAMLET/assets/pxd_lists/prefetch_test100_PXD059080.txt"
+DEST_DIR=/scratch/ims86/prefetch_test100
+
+python "$HAMLET/src/python/bulk_prefetch_mzml.py" \
+  --pxd-list "$PXD_LIST" \
+  --dest-dir "$DEST_DIR" \
+  --max-raw-files 25 \
+  --concurrency 10 \
+  --use-aria2c \
+  --aria2c-threads 4 \
+  --summary-json "$DEST_DIR/prefetch_test100_summary.json"
+```
+
+**Example: slurm job to run the full pipeline against already-prefetched mzML
+(`slurm/PXD067317_prefetched.slurm`)**, passing the same `--dest-dir` as
+`--central_mzml_dir` so `fetch_pxd` skips re-downloading/re-converting:
+```bash
+#!/bin/bash
+#SBATCH --job-name=PXD067317_prefetched
+#SBATCH --partition=standard
+#SBATCH --gres=gpu:1
+#SBATCH --cpus-per-task=10
+#SBATCH --mem=64G
+#SBATCH --time=48:00:00
+#SBATCH --output=HAMLETruns/PXD067317_prefetched/slurm_%j.log
+
+HAMLET=/path/to/HAMLET
+RUN_DIR="$HAMLET/HAMLETruns/PXD067317_prefetched"
+PXD=PXD067317
+CENTRAL_MZML_DIR=/scratch/ims86/prefetch_test100
+
+nextflow -log "$RUN_DIR/nextflow.log" run "$HAMLET/main.nf" \
+  -profile roar_basic,roar_basic_gpu,casanovo_group_storage \
+  -w "$RUN_DIR/work" \
+  --pxd "$PXD" \
+  --outdir "$RUN_DIR/results" \
+  --stage_manifest "$RUN_DIR/results/pipeline_stage_manifest.json" \
+  --central_mzml_dir "$CENTRAL_MZML_DIR" \
+  --mode full \
+  --run_llm_extraction true \
+  -resume
+```
+
 ### Using pre-configured test datasets
 
 Test PXD lists are available in [assets/pxd_test_files/](assets/pxd_test_files/) for validation and CI/CD:
