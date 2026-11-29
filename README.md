@@ -1,4 +1,4 @@
-alright # HAMLET
+# HAMLET
 
 **v3.0.1 migration:** fetch/conversion/RunAssessor and organism identification now
 use [MassSpecOrganismID](submodules/MassSpecOrganismID). Sequencing uses installed
@@ -315,7 +315,16 @@ v3.0.1 jobs are described in [slurm/v3.0.1/README.md](slurm/v3.0.1/README.md).
 
 ---
 
-## 2. Pipeline Usage Modes
+## 2. Running HAMLET
+
+**The recommended way to run HAMLET is to prefetch a PXD's (or PXD batch's)
+RAW/mzML data first, then point the full pipeline at the prefetched data with
+`--central_mzml_dir`.** This decouples the slow, network-bound
+download/conversion step from the GPU-bound pipeline run, lets you stage many
+PXDs' data ahead of time on CPU-only nodes, and means every pipeline run
+resumes instantly against data that's already on disk and already validated.
+This is the pattern used to run the `prefetch_test100` validation batch
+referenced throughout this README.
 
 Activate `meti_env` before launching Nextflow. The checked-in default
 `--conda_base` is ROAR-specific (`/storage/group/epo2/default/ims86/miniconda3`),
@@ -325,66 +334,14 @@ override individual environment paths; inspect them or pass
 `--meti_env_path`, `--search_env_path`, `--casanovo_env_path`, and
 `--cascadia_env_path` explicitly when needed.
 
-### Single PXD
+### Step 1: Prefetch PXDs (standalone, outside Nextflow)
 
-```bash
-nextflow run main.nf --pxd PXD000070
-```
-
-### Single PXD — limit files (for quick testing)
-
-```bash
-nextflow run main.nf \
-  --pxd PXD000070 \
-  --max_raw_files 3 \
-  -resume
-```
-
-### Globus download and runAssessor-only mode
-
-Use `--globus` to transfer selected PRIDE RAW files from the EMBL-EBI Public Data collection. The Globus CLI must be authenticated, and Globus Connect Personal must expose `--central_mzml_dir` on the destination host.
-
-Use `--mode 'runassessor only'` to run combined `fetch_pxd`/RunAssessor and write
-the PXD's aggregated-results JSON, then stop. No organism identification,
-database search, or agentic processes are launched.
-
-```bash
-nextflow run main.nf \
-  -c assets/nextflow_configs/nextflow_JS2.config \
-  --pxd PXD000070 \
-  --globus \
-  --mode 'runassessor only' \
-  --max_raw_files 1 \
-  -resume
-```
-
-### Batch from CSV
-
-The CSV must have a `PXD` column:
-```csv
-PXD
-PXD000070
-PXD000312
-PXD000534
-```
-
-```bash
-nextflow run main.nf \
-  --pxd_csv master.csv \
-  --num_pxds 10 \
-  --max_raw_files 5 \
-  -resume
-```
-
-### Bulk pre-fetch & convert (standalone, outside Nextflow)
-
-`src/python/bulk_prefetch_mzml.py` downloads and converts RAW→mzML for a batch of
-PXDs ahead of time, independent of any Nextflow run. It reuses the same
-fetch/convert/validate logic as `fetch_pxd` (via `FetchPXD.py`), so the resulting
-`<dest-dir>/<PXD>/*.mzML` + `fetch_inventory.json` files are recognized by the
-pipeline as already-fetched when later run with `--central_mzml_dir`. This is
-useful for staging large batches of downloads on a CPU/network-bound node while
-GPU nodes are busy, so the full pipeline can start immediately once data lands.
+`src/python/bulk_prefetch_mzml.py` downloads and converts RAW→mzML for a batch
+of one or more PXDs ahead of time, independent of any Nextflow run. It reuses
+the same fetch/convert/validate logic as `fetch_pxd` (via `FetchPXD.py`), so the
+resulting `<dest-dir>/<PXD>/*.mzML` + `fetch_inventory.json` files are
+recognized by the pipeline as already-fetched when later run with
+`--central_mzml_dir`.
 
 ```bash
 python src/python/bulk_prefetch_mzml.py \
@@ -396,6 +353,9 @@ python src/python/bulk_prefetch_mzml.py \
   --aria2c-threads 4 \
   --summary-json /scratch/ims86/my_batch/summary.json
 ```
+
+`--pxd-list` is a plain text file, one PXD accession per line (`#`-prefixed
+lines ignored) — it can hold a single PXD or hundreds.
 
 Key arguments:
 
@@ -409,11 +369,15 @@ Key arguments:
 | `--aria2c-threads` | Connections/segments per aria2c download |
 | `--summary-json` | Optional path to write a JSON summary of results |
 
-**Example: slurm job to download a batch (`slurm/prefetch_test100_PXD059080.slurm`)**
+**Full example: slurm job to prefetch a batch of PXDs**
+(`slurm/prefetch_test100_PXD059080.slurm`, as used for the 100-PXD
+`prefetch_test100` validation batch — `assets/pxd_lists/prefetch_test100_PXD059080.txt`
+lists all 100 accessions, one per line):
 ```bash
 #!/bin/bash
 #SBATCH --job-name=prefetch_test100
 #SBATCH --partition=standard
+#SBATCH --account=ncems_cr_default
 #SBATCH --cpus-per-task=10
 #SBATCH --mem=32G
 #SBATCH --time=48:00:00
@@ -422,6 +386,11 @@ Key arguments:
 HAMLET=/path/to/HAMLET
 PXD_LIST="$HAMLET/assets/pxd_lists/prefetch_test100_PXD059080.txt"
 DEST_DIR=/scratch/ims86/prefetch_test100
+
+mkdir -p "$DEST_DIR" "$HAMLET/slurm/logs"
+
+source /path/to/miniconda3/etc/profile.d/conda.sh
+conda activate meti_env
 
 python "$HAMLET/src/python/bulk_prefetch_mzml.py" \
   --pxd-list "$PXD_LIST" \
@@ -433,23 +402,55 @@ python "$HAMLET/src/python/bulk_prefetch_mzml.py" \
   --summary-json "$DEST_DIR/prefetch_test100_summary.json"
 ```
 
-**Example: slurm job to run the full pipeline against already-prefetched mzML
-(`slurm/PXD067317_prefetched.slurm`)**, passing the same `--dest-dir` as
-`--central_mzml_dir` so `fetch_pxd` skips re-downloading/re-converting:
+Submit it like any other Slurm job: `sbatch slurm/prefetch_test100_PXD059080.slurm`.
+This single job downloads/converts all 100 listed PXDs sequentially on one
+CPU-only allocation, so GPU nodes stay free for pipeline runs.
+
+### Step 2: Run the full pipeline against the prefetched data
+
+Once a PXD's download is complete (its `<dest-dir>/<PXD>/fetch_inventory.json`
+has `"complete": true`), launch the full pipeline against it, passing the same
+directory as `--central_mzml_dir` so `fetch_pxd` sees the files as already
+fetched and skips re-downloading/re-converting entirely.
+
+**Full example: slurm job to run the full pipeline against prefetched mzML**
+(`slurm/PXD067317_prefetched.slurm` — one such job was generated per PXD in the
+`prefetch_test100` batch, by substituting the PXD into this template):
 ```bash
 #!/bin/bash
 #SBATCH --job-name=PXD067317_prefetched
 #SBATCH --partition=standard
+#SBATCH --account=ncems_cr_default
+#SBATCH --nodes=1
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=10
 #SBATCH --mem=64G
 #SBATCH --time=48:00:00
 #SBATCH --output=HAMLETruns/PXD067317_prefetched/slurm_%j.log
 
+set -euo pipefail
+
 HAMLET=/path/to/HAMLET
 RUN_DIR="$HAMLET/HAMLETruns/PXD067317_prefetched"
 PXD=PXD067317
+TAXONOMY_DIR="$HAMLET/assets/taxonomy"
+CASCADIA_MODEL="$HAMLET/assets/cascadia.ckpt"
+# Same --dest-dir used in Step 1: fetch_pxd finds the mzML/fetch_inventory.json
+# already there and skips re-downloading/re-converting.
 CENTRAL_MZML_DIR=/scratch/ims86/prefetch_test100
+
+mkdir -p "$RUN_DIR"
+cd "$RUN_DIR"
+
+source /path/to/miniconda3/etc/profile.d/conda.sh
+conda activate meti_env
+
+for reference in "$TAXONOMY_DIR/nodes.dmp" "$TAXONOMY_DIR/names.dmp" "$CASCADIA_MODEL"; do
+    if [[ ! -r "$reference" || ! -s "$reference" ]]; then
+        echo "ERROR: Missing reference: $reference" >&2
+        exit 1
+    fi
+done
 
 nextflow -log "$RUN_DIR/nextflow.log" run "$HAMLET/main.nf" \
   -profile roar_basic,roar_basic_gpu,casanovo_group_storage \
@@ -463,101 +464,30 @@ nextflow -log "$RUN_DIR/nextflow.log" run "$HAMLET/main.nf" \
   -resume
 ```
 
-### Using pre-configured test datasets
-
-Test PXD lists are available in [assets/pxd_test_files/](assets/pxd_test_files/) for validation and CI/CD:
-
-| Dataset | Count | Purpose |
-|---------|-------|---------|
-| `ConsolidatedTestPXDs.csv` | 142 | Comprehensive test — all validated test PXDs |
-| `GoldStandardSDRFs.csv` | 101 | Production validation — datasets with known-good SDRFs |
-| `PXDsTest.csv` | 2 | Quick smoke test for CI/CD pipelines |
-| `PXDsingle.csv` | 1 | Single-PXD debugging |
-
-**Quick test with 2 PXDs (fast validation):**
-```bash
-nextflow run main.nf \
-  --pxd_csv assets/pxd_test_files/PXDsTest.csv \
-  --max_raw_files 3 \
-  -resume
-```
-
-**Comprehensive test with 20 datasets:**
-```bash
-nextflow run main.nf \
-  --pxd_csv assets/pxd_test_files/ConsolidatedTestPXDs.csv \
-  --num_pxds 20 \
-  --max_raw_files 5 \
-  -resume
-```
-
-See [assets/pxd_test_files/README.md](assets/pxd_test_files/README.md) for detailed information about each test set.
-
-### Pipeline modes and updating existing results
-
-Select one mode with `--mode` (default: `full`). Quote names containing spaces;
-equivalent underscore or hyphen spellings are also accepted.
-
-| Mode | Work performed | Stops after |
-|------|----------------|-------------|
-| `full` | Fetch/assessment, organism ID, search, aggregation, agentic/judge/SDRF | SDRF finalization |
-| `runassessor only` | Fetch/assessment and aggregation | Aggregated-results JSON |
-| `organism only` | Fetch/assessment, acquisition detection, organism ID, aggregation | Aggregated-results JSON |
-| `search only` | Fetch/assessment, acquisition detection, taxid selection, search, aggregation | Aggregated-results JSON |
-| `agentic only` | Reuse stored aggregates; run agentic extraction, judge, SDRF | SDRF finalization |
-
-The old `--agentic_only`, `--runAssessorOnly`, `--run_organism_id`,
-`--run_search`, and `--run_agentic_metadata` flags have been removed; supplying
-them fails with a migration message. Regenerate previously generated job scripts.
-
-To refresh one stage while preserving the other aggregate sections:
+Generate one of these per PXD with a simple substitution and submit them all:
 
 ```bash
-nextflow run main.nf --pxd PXD000070 --mode 'search only' \
-  --num_gpus 0 \
-  --update_from_existing true \
-  --existing_results_dir /path/to/prior/results \
-  --outdir /path/to/new/results
+for p in PXD000475 PXD002501 PXD003789; do   # any PXDs already prefetched into $CENTRAL_MZML_DIR
+  sed "s/PXD067317/${p}/g" slurm/PXD067317_prefetched.slurm > "slurm/${p}_prefetched.slurm"
+  sbatch "slurm/${p}_prefetched.slurm"
+done
 ```
 
-Update mode uses
-`<existing_results_dir>/<PXD>/<PXD>_aggregated_results.json` as its base.
-Organism-only replaces organism identification; search-only replaces search/PTM
-results, modification-site fractions, and taxid warnings; RunAssessor-only
-replaces RunAssessor and PRIDE metadata. Other sections, including custom data
-and prior publication metadata, survive even when their source files are gone.
-Version, run mode, aggregation timestamp, relevant input paths, and processing
-summary are refreshed. Search-only can also recover taxid evidence from the
-embedded organism predictions and metadata if original source files are missing.
-Full update refreshes all main stages but retains extra fields and existing
-LLM-extracted metadata when no replacement is available.
+Each job writes its final report to
+`HAMLETruns/<PXD>_prefetched/results/<PXD>/<PXD>_aggregated_results.json`
+(the aggregation step still fetches/validates spectra as a safety check, but
+finds them already present and skips straight to processing).
 
-If the base aggregate is absent, HAMLET explicitly reports this and rebuilds
-from available stage outputs, including reusable prior stage directories.
-Malformed aggregates or mismatched PXD IDs fail rather than silently discarding
-data. The prior directory is never overwritten: `--outdir` must differ from
-`--existing_results_dir`. Spectra and tools needed for the selected stage are
-still required; missing spectra are fetched as usual.
+### Other invocation patterns and partial modes
 
-For organism-only or RunAssessor-only updates, use the same directory arguments
-with `--mode 'organism only'` or `--mode 'runassessor only'`, respectively.
-The partial modes do not require an OpenRouter key unless optional baseline
-LLM extraction is explicitly enabled.
-
-Agentic-only uses a **flat directory of stored aggregate files**, not the
-per-PXD results-root layout used by `--existing_results_dir`:
-
-```bash
-export OPENROUTER_API_KEY="sk-or-..."
-nextflow run main.nf --pxd PXD000070 --mode 'agentic only' \
-  --aggregated_results_dir /path/to/aggregates \
-  --outdir /path/to/new/agentic_results -resume
-# Input: /path/to/aggregates/PXD000070_aggregated_results.json
-```
-
-Do not combine agentic-only with `--update_from_existing`. It reuses the supplied
-aggregate and runs extraction, judging, and SDRF finalization without launching
-fetch, RunAssessor, organism ID, or search.
+Running `nextflow run main.nf --pxd <PXD>` directly (without prefetching) still
+works and is useful for one-off quick tests — see
+[docs/README.md](docs/README.md) for direct single-PXD runs, CSV-batch runs,
+Globus transfer, and the pre-configured CI/CD test datasets. `--mode` also
+accepts several partial pipeline modes besides `full` (see the `--mode` entry
+in [Parameters](#parameters) below for a summary, and
+[docs/README.md](docs/README.md) for full invocation examples, including the
+`--update_from_existing` reprocessing workflow).
 
 ### Manifest-driven stage control
 
@@ -588,48 +518,6 @@ Organism identification has a 12-hour Nextflow process limit. Future Slurm
 submissions request 48 hours for the entire job, including fetching and
 aggregation, not just organism identification. Changes apply to newly launched
 Nextflow runs, not processes already running.
-
-Default behavior for a normal run:
-
-```bash
-nextflow run main.nf --pxd_csv master.csv -resume
-```
-
-Force acquisition mode or provide fallback taxid:
-
-```bash
-nextflow run main.nf \
-  --pxd PXD000070 \
-  --acquisition_type DDA \
-  --taxid 9606 \
-  -resume
-```
-
-### Example: disable a stage for one PXD in the manifest
-
-```bash
-python - <<'PY'
-import json
-from pathlib import Path
-
-mf = Path('results/pipeline_stage_manifest.json')
-data = json.loads(mf.read_text())
-data['pxds']['PXD000070']['stages']['llm_judge']['availability'] = False
-mf.write_text(json.dumps(data, indent=2))
-print('Updated manifest: disabled llm_judge for PXD000070')
-PY
-```
-
-### With optional LLM extraction
-
-```bash
-export OPENROUTER_API_KEY="sk-or-..."
-
-nextflow run main.nf \
-  --pxd_csv master.csv \
-  --run_llm_extraction true \
-  -resume
-```
 
 ---
 
@@ -809,7 +697,7 @@ python src/python/pride_survey.py \
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `--mode` | `full` | Select one of the five pipeline modes above |
+| `--mode` | `full` | `full` (recommended — see [Running HAMLET](#2-running-hamlet)) runs fetch/assessment, organism ID, search, aggregation, and the agentic/judge/SDRF stages. Partial modes stop after writing the aggregated-results JSON: `runassessor only` (fetch + assessment only), `organism only` (+ organism identification), `search only` (+ taxid selection and database search). `agentic only` skips fetch/organism ID/search entirely and reuses a stored aggregate (via `--aggregated_results_dir`) to run agentic extraction, judging, and SDRF finalization. Quote names containing spaces. Full worked examples for each partial mode, plus the `--update_from_existing` reprocessing workflow, are in [docs/README.md](docs/README.md#pipeline-modes-and-updating-existing-results). |
 | `--runassessor_submodule_dir` | `submodules/runassessor` | Retained legacy process setting; active fetch uses the installed RunAssessor package |
 | `--organism_id_submodule_dir` | `submodules/MassSpecOrganismID` | Standalone fetch and organism-ID source |
 
@@ -930,6 +818,7 @@ Start with [store/README.md](store/README.md) for the complete store schema, ver
 
 | Topic | Documentation |
 |---|---|
+| Legacy usage patterns (single-PXD, CSV batch, Globus, partial modes) | [docs/README.md](docs/README.md) |
 | Agentic-only execution | [docs/AGENTIC_ONLY_WORKFLOW.md](docs/AGENTIC_ONLY_WORKFLOW.md), [docs/RUNNING_SINGLE_PXD_AGENTIC.md](docs/RUNNING_SINGLE_PXD_AGENTIC.md) |
 | Store schema and output validation | [store/README.md](store/README.md), [docs/guides/AGGREGATED_RESULTS_SCHEMA.md](docs/guides/AGGREGATED_RESULTS_SCHEMA.md), [docs/guides/PIPELINE_VERIFICATION.md](docs/guides/PIPELINE_VERIFICATION.md) |
 | Pipeline architecture | [docs/architecture/IMPLEMENTATION_NOTES.md](docs/architecture/IMPLEMENTATION_NOTES.md), [docs/architecture/TAXID_DETERMINATION.md](docs/architecture/TAXID_DETERMINATION.md), [docs/ARCHITECTURE_PER_FILE_CLOSED_SEARCH.md](docs/ARCHITECTURE_PER_FILE_CLOSED_SEARCH.md) |
