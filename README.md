@@ -1,4 +1,4 @@
-# HAMLET
+alright # HAMLET
 
 **v3.0.1 migration:** fetch/conversion/RunAssessor and organism identification now
 use [MassSpecOrganismID](submodules/MassSpecOrganismID). Sequencing uses installed
@@ -19,7 +19,7 @@ flowchart TD
   A["PRIDE Archive<br/>RAW files and project metadata"] --> B["<b>FetchPXD.py</b><br/><small>Nextflow: fetch_pxd</small>"]
   B --> C["spectral_files/PXD<br/>mzML, PRIDE metadata"]
 
-  C --> D["<b>nested RunAssessor submodule</b><br/><small>inside Nextflow: fetch_pxd</small>"]
+  C --> D["<b>RunAssessor 0.9.1 package</b><br/><small>inside Nextflow: fetch_pxd</small>"]
   C --> E["<b>determine_acquisition_params.py</b><br/><small>Nextflow: determine_acquisition_params</small>"]
   D --> E
   D --> F["runAssessor study_metadata.json"]
@@ -46,10 +46,7 @@ flowchart TD
   P --> Q
   Q --> R["PXD.sdrf.tsv and confidence sidecar"]
 
-  C --> S["<b>create_minimal_aggregated_results.py</b><br/><small>Nextflow: create_minimal_aggregated_results<br/>agentic-only path</small>"]
-  D --> S
-  E --> S
-  S --> M
+  S["Stored full aggregated-results JSON<br/>agentic-only input"] --> N
 ```
 
 ### What HAMLET does
@@ -58,24 +55,71 @@ flowchart TD
 2. **Assesses** each run with runAssessor — detects acquisition type (DDA/DIA), labeling, instrument model, fragmentation
 3. **Identifies organisms** through the MassSpecOrganismID submodule using installed Casanovo/Cascadia + patched Peptonizer2000, with PRIDE project organism metadata used to augment the taxid search pool
 4. **Routes searches** automatically — DDA via SAGE, DIA via DIA-NN (controlled by `--acquisition_type`)
-5. **Extracts publication metadata** via optional LLM prompting (`--run_llm_extraction`) and manifest-controlled downstream agentic stages
+5. **Extracts publication metadata** via optional baseline LLM prompting (`--run_llm_extraction`) and downstream agentic stages in `full`/`agentic only` modes
 6. **Aggregates** all per-PXD outputs into a single `*_aggregated_results.json` report
 7. **Generates SDRF** — the agentic pipeline can produce SDRF-Proteomics v1.1.0 TSV files via `src/python/run_agentic_metadata.py`
 
-The pipeline is **100% container-free**, using conda environments for all tools.
+The standard pipeline uses conda environments without containers. Non-Thermo vendor
+RAW formats may require a separately provisioned ProteoWizard/Wine or Apptainer
+converter; these vendor converters are not installed by the conda bootstrap.
 
 ### Checking archived aggregated results
+
+The [ResultsTracker](Trackers/ResultsTracker.csv) instead inventories populated
+results in **HAMLETruns only**, including published and work-cache aggregates.
+It preserves the input PXD order and reports `runAssessor`,
+`organism_identification.results`, `open_search`, `modification_site_fractions`,
+`notes`, and `final_aggregated_results`. A flag can be supported by any readable
+aggregate for that PXD; the original stage source files need not exist.
+For explicitly reviewed insufficient-peptide or insufficient-taxonomic-evidence
+outcomes, the organism flag records accepted completion rather than the presence
+of predictions.
+
+`final_aggregated_results` is the absolute path to the newest single aggregate
+that has populated `runAssessor`, organism results (or an explicitly accepted
+insufficient-peptide/taxonomic-evidence empty outcome), and open search, plus
+`modification_site_fractions` or a note recording why fractions were skipped
+(no PTMs passed filtering, insufficient high-confidence PSMs, or missing
+PTM-Shepherd summary). The 30 reviewed insufficient-peptide outcomes from
+organism-only array 57217525 are marked `organism_identification.results=True`
+with explanatory notes and final aggregate paths. Their JSON results remain
+empty and their historical status is preserved; no predictions are invented.
+An additional 81 reviewed outcomes from that array (44 with no retained
+taxonomic matches and 37 with insufficient peptide support) use the same
+completion, notes, and final-path convention. This is a review decision, not a
+claim that every block succeeded: the historical network interruption for
+PXD014238 remains documented, and empty predictions/statuses are not rewritten.
+For the audited runs, available block taxon tables were backfilled, concatenated
+under `organism_identification.results[].data`. The 77 runs where every block
+completed but none exceeded 0.8 are marked True with their best score noted.
+These are post-hoc repairs, not a change to the pipeline aggregator or Slurm
+postcheck, which still require updates before rerunning. The column is blank
+when no one aggregate qualifies.
+
+`open_search=True` requires a positive finite open-search PSM count in
+`Search_and_modification_results.pass1_open_search`, not just paths or empty
+containers. Notes distinguish explicit no-PTM filtering/threshold skips,
+insufficient high-confidence PSMs, and missing fractions without a recorded
+reason. They use embedded pipeline events or available aggregate-sidecar logs;
+missing fractions alone never prove that the 0.5% threshold was not met.
+Notes from a different run are historical evidence, not proof every run had the
+same outcome. Open-search-only results remain `modification_site_fractions=False`.
+The [revised Slurm set](slurm/v3.0.1/README.md) excludes search-only reruns for
+recorded no-PTM discovery, insufficient-confidence, and missing-PTM-summary
+outcomes when open search is populated. Unknown causes still receive search
+jobs. These scheduling exclusions do not mark fractions as populated or relax
+the retained jobs' postchecks.
 
 `src/python/enrich_sections_from_tar.py` fills the five section/path columns in a
 ROAR-enriched CSV using JSONs inside `.tar`, `.tar.gz`, or `.tar.zst` archives,
 without extracting files. It streams each archive once, with one process per
 archive (up to `--workers`). Compressed archives still require a full sequential
 decompression scan; additional workers beyond the number of archives do not help.
-For Zstandard, install `zstandard` in the Python environment used to run the script.
+The setup-managed `meti_env` includes `zstandard` for Zstandard archives.
 
 ```bash
-python3 -m pip install zstandard
-python3 src/python/enrich_sections_from_tar.py \
+conda activate meti_env
+python src/python/enrich_sections_from_tar.py \
   --csv Trackers/subset_nonzero_ROAR_sections.csv \
   --output Trackers/subset_nonzero_all_sections.csv \
   --workers 3 \
@@ -109,6 +153,7 @@ Use the original ROAR-enriched CSV as input, not a previous archive-enriched out
 | Requirement | Notes |
 |------------|-------|
 | Linux (x86-64) | Tested on Ubuntu 22.04+ |
+| git | Required to initialize the pinned submodules; the MassSpecOrganismID URL uses GitHub SSH authentication |
 | [Nextflow](https://www.nextflow.io/docs/latest/install.html) ≥ 25.04 | `curl -s https://get.nextflow.io \| bash` |
 | curl or wget | For Miniconda and file downloads |
 | NVIDIA GPU | Optional — speeds up organism identification (Casanovo) |
@@ -117,20 +162,40 @@ Use the original ROAR-enriched CSV as input, not a previous archive-enriched out
 ### 2. Clone and bootstrap
 
 ```bash
-git clone <repo-url> HAMLET
+git clone https://github.com/NCEMS/HAMLET.git HAMLET
 cd HAMLET
 bash src/setup.sh
 ```
 
 `src/setup.sh` will:
 - Install Miniconda if not already present (then ask you to re-run after `source ~/.bashrc`)
+- Initialize the pinned RunAssessor, MassSpecOrganismID (including nested dependencies),
+  and agentic-metadata submodules; setup does not follow their latest remote branches
 - Create four conda environments from [src/conda_envs/](src/conda_envs/):
-  - `meti_env` — core tools: FetchPXD, SAGE, runAssessor, aggregation scripts
-  - `search_env` — database search dependencies
+  - `meti_env` — fetch/conversion, RunAssessor, Peptonizer, aggregation, OpenRouter agents/judges, archive utilities
+  - `search_env` — SAGE/DIA-NN, PTM-Shepherd, NumPy/pandas/requests, Parquet support
   - `cascadia_env` — installed Cascadia DIA peptide identification runtime
   - `casanovo_env` — installed Casanovo DDA peptide identification runtime
-- Verify key executables (`ThermoRawFileParser`, `aria2c`, etc.)
+- Apply the nested Peptonizer patches and install that package into `meti_env`
+- Install required search binaries/JARs; FragPipe/MSFragger are optional, not part of the active SAGE/DIA-NN route
+- Download the Cascadia checkpoint if absent
+- Verify runtime imports, sequencer entrypoints, and required executables; failed required installs stop setup
 - Download NCBI taxonomy database files (nodes.dmp, names.dmp) for organism identification
+
+Setup creates or updates environments and may prune packages. Do not run it
+against shared environments while HAMLET jobs are using them. The four
+non-`_resolved` YAMLs are the installation sources; local `_resolved.yml` exports
+are machine-specific snapshots, not portable installation manifests.
+
+Casanovo 4.3.0 and Cascadia 0.0.7 use separate, compatible PyTorch/CUDA 11.8
+stacks with NumPy below 2. A compatible NVIDIA host driver is needed for GPU
+execution; CPU execution remains available with `--num_gpus 0`. Setup's GPU
+checks do not replace validation on an allocated compute node.
+
+The active HAMLET agentic wrapper uses the pinned submodule's OpenRouter
+`main.py` extraction/integration path, not its optional DocETL or ontology
+embedding workflows. Those standalone workflows need their own additional
+dependencies and are not enabled by `--mode 'agentic only'`.
 
 ### 3. Download the NCBI taxonomy database (required for organism identification)
 
@@ -144,7 +209,8 @@ This downloads and extracts:
 - `nodes.dmp` (206 MB) — NCBI taxid hierarchy
 - `names.dmp` (277 MB) — NCBI taxid to organism name mapping
 
-These files are required for accurate species-level organism identification but will fall back gracefully if missing (using simple taxid counting).
+Treat these files as required references for organism-identification runs.
+Setup fails if their download fails rather than declaring the installation complete.
 
 ### 4. Download the Cascadia model (required for DIA)
 
@@ -156,7 +222,8 @@ The Cascadia checkpoint (558 MB) is stored separately from the repo:
    mv ~/Downloads/cascadia.ckpt assets/
    ```
 
-If you only process DDA datasets you can skip this step.
+Setup attempts this download automatically. A manually prepared DDA-only
+installation does not need the DIA model for inference.
 
 ### 5. Set the OpenRouter API key (required for LLM/agentic features)
 
@@ -207,16 +274,19 @@ instead to confirm the image is readable and its tools resolve:
 apptainer exec /storage/group/epo2/default/software/HAMLET/containers/hamlet.sif bash -lc 'source /opt/conda/etc/profile.d/conda.sh; conda activate meti_env; command -v sage && command -v diann && command -v ThermoRawFileParser && sage --version && echo CONTAINER_OK'
 ```
 
-A successful run prints the three tool paths, `sage 0.14.6`, and `CONTAINER_OK`. Any other
+A successful run prints the three tool paths, the installed SAGE version, and `CONTAINER_OK`. Any other
 user on the HPC can run this same command against
 `/storage/group/epo2/default/software/HAMLET/containers/hamlet.sif` from any directory —
 no need to be inside this repo checkout.
 
 **One-time runtime setup** — install the patched nested Peptonizer package into
-the container's `meti_env` from the bind-mounted checkout:
+the container's `meti_env` from the bind-mounted checkout. This requires a
+writable environment (for example a site-provisioned writable overlay); a
+read-only SIF cannot persist a pip installation:
 
 ```bash
-apptainer exec containers/hamlet.sif /opt/conda/envs/meti_env/bin/python \
+apptainer exec --overlay /path/to/writable-overlay.img \
+  containers/hamlet.sif /opt/conda/envs/meti_env/bin/python \
   src/python/install_organism_id.py --submodule submodules/MassSpecOrganismID
 ```
 
@@ -228,7 +298,7 @@ image (`/opt/conda/envs/*`), and combine it with the site profile(s) you'd other
 the local executor's child processes inherit the container's environment and GPU access:
 
 ```bash
-apptainer exec --nv containers/hamlet.sif bash -lc "
+apptainer exec --nv --overlay /path/to/writable-overlay.img containers/hamlet.sif bash -lc "
   source /opt/conda/etc/profile.d/conda.sh
   conda activate meti_env
   nextflow run main.nf \
@@ -238,13 +308,22 @@ apptainer exec --nv containers/hamlet.sif bash -lc "
 "
 ```
 
-See [PXD073162GPU.slurm](PXD073162GPU.slurm) for a full working example that runs this way
-under SLURM — it runs the casanovo-data fixup once, then wraps the entire `nextflow run`
-invocation (fetch → organism ID → search → LLM/agentic metadata) in `apptainer exec --nv`.
+Use an overlay writable by the invoking container user and retain it for
+subsequent runs. Older images must be rebuilt from the current environment
+manifests. Historical Slurm examples may use retired flags; the current
+v3.0.1 jobs are described in [slurm/v3.0.1/README.md](slurm/v3.0.1/README.md).
 
 ---
 
 ## 2. Pipeline Usage Modes
+
+Activate `meti_env` before launching Nextflow. The checked-in default
+`--conda_base` is ROAR-specific (`/storage/group/epo2/default/ims86/miniconda3`),
+not necessarily your local installation. For another installation, add
+`--conda_base "$(conda info --base)"` to the examples below. Site profiles may
+override individual environment paths; inspect them or pass
+`--meti_env_path`, `--search_env_path`, `--casanovo_env_path`, and
+`--cascadia_env_path` explicitly when needed.
 
 ### Single PXD
 
@@ -435,6 +514,7 @@ To refresh one stage while preserving the other aggregate sections:
 
 ```bash
 nextflow run main.nf --pxd PXD000070 --mode 'search only' \
+  --num_gpus 0 \
   --update_from_existing true \
   --existing_results_dir /path/to/prior/results \
   --outdir /path/to/new/results
@@ -459,6 +539,26 @@ data. The prior directory is never overwritten: `--outdir` must differ from
 `--existing_results_dir`. Spectra and tools needed for the selected stage are
 still required; missing spectra are fetched as usual.
 
+For organism-only or RunAssessor-only updates, use the same directory arguments
+with `--mode 'organism only'` or `--mode 'runassessor only'`, respectively.
+The partial modes do not require an OpenRouter key unless optional baseline
+LLM extraction is explicitly enabled.
+
+Agentic-only uses a **flat directory of stored aggregate files**, not the
+per-PXD results-root layout used by `--existing_results_dir`:
+
+```bash
+export OPENROUTER_API_KEY="sk-or-..."
+nextflow run main.nf --pxd PXD000070 --mode 'agentic only' \
+  --aggregated_results_dir /path/to/aggregates \
+  --outdir /path/to/new/agentic_results -resume
+# Input: /path/to/aggregates/PXD000070_aggregated_results.json
+```
+
+Do not combine agentic-only with `--update_from_existing`. It reuses the supplied
+aggregate and runs extraction, judging, and SDRF finalization without launching
+fetch, RunAssessor, organism ID, or search.
+
 ### Manifest-driven stage control
 
 HAMLET now uses `results/pipeline_stage_manifest.json` as the single source of truth for per-PXD stage execution.
@@ -473,14 +573,21 @@ HAMLET now uses `results/pipeline_stage_manifest.json` as the single source of t
 
 ### RunAssessor within MassSpecOrganismID
 
-MassSpecOrganismID uses its pinned nested RunAssessor dependency. Initialize it with:
+MassSpecOrganismID uses the `runassessor==0.9.1` package in `meti_env`, invoked
+with `python -m runassessor.runassessor`. The environment manifest pins this
+version; to upgrade an existing environment:
 
 ```bash
-git submodule update --init --recursive submodules/MassSpecOrganismID
+conda run -n meti_env python -m pip install runassessor==0.9.1
 ```
 
 The retained legacy `run_assessor` process and its script override are not used
 by the v3.0.1 workflow.
+
+Organism identification has a 12-hour Nextflow process limit. Future Slurm
+submissions request 48 hours for the entire job, including fetching and
+aggregation, not just organism identification. Changes apply to newly launched
+Nextflow runs, not processes already running.
 
 Default behavior for a normal run:
 
@@ -646,6 +753,7 @@ python src/python/pride_survey.py \
 | `--globus_destination_collection` | local collection | Destination UUID; discovered with `globus endpoint local-id` when unset |
 | `--globus_destination_base` | `central_mzml_dir` | Destination collection path corresponding to central storage |
 | `--use_aria2c` | `true` | Parallel downloads via aria2c |
+| `--use_wget` | `false` | Explicitly use wget for RAW downloads instead of aria2c. Cannot be combined with `--globus`. |
 | `--aria2c_threads` | `16` | aria2c concurrency per download |
 | `--download_timeout` | `4h` | Timeout for download + mzML conversion |
 | `--max_parallel_pxds` | `10` | Max PXDs fetched at the same time |
@@ -668,7 +776,7 @@ python src/python/pride_survey.py \
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `--taxid` | unset | Fallback taxid if organism detection fails |
+| `--taxid` | `9606` | Fallback taxid if no organism evidence is available; override for nonhuman datasets |
 | `--sage_config` | `assets/default_sage.config` | SAGE search configuration |
 | `--search_min_ptm_psms` | `50` | Min PSMs for a PTM to be included |
 | `--search_max_variable_mods` | `3` | Max variable-mod residue types per search |
@@ -682,7 +790,7 @@ python src/python/pride_survey.py \
 | `--denovo_threshold` | `70` | Min Casanovo/Cascadia peptide confidence |
 | `--min_peptides_for_peptonizer` | `5` | Min peptides required to run Peptonizer2000 |
 | `--contaminants_fasta` | `assets/UniversalContaminats.fasta` | Contaminant sequences |
-| `--taxid_list_file` | `assets/taxid_lists/CommonPRIDEtaxids.txt` | Allowed taxid list |
+| `--taxid_blocks_file` | `assets/taxid_lists/AllPRIDEtaxids.csv` | Taxid-block definitions used by taxid selection |
 | `--organism_id_all` | `false` | Run organism identification on all files even when one representative file would suffice |
 | `--num_gpus` | `2` | Number of GPUs for de novo sequencing (controls `maxForks` + `CUDA_VISIBLE_DEVICES` assignment; set to `0` or `1` for single-GPU systems) |
 
@@ -702,16 +810,16 @@ python src/python/pride_survey.py \
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `--mode` | `full` | Select one of the five pipeline modes above |
-| `--runassessor_submodule_dir` | `submodules/runassessor` | Preferred runAssessor submodule directory |
+| `--runassessor_submodule_dir` | `submodules/runassessor` | Retained legacy process setting; active fetch uses the installed RunAssessor package |
 | `--organism_id_submodule_dir` | `submodules/MassSpecOrganismID` | Standalone fetch and organism-ID source |
 
 ### Tool paths
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `--conda_base` | `~/miniconda3` | Conda installation prefix |
+| `--conda_base` | `/storage/group/epo2/default/ims86/miniconda3` | ROAR default; pass your actual Conda installation prefix elsewhere |
 | `--cascadia_model_path` | `assets/cascadia.ckpt` | Cascadia DIA model checkpoint |
-| `--peptonizer2000_host_path` | `src/Peptonizer2000` | Peptonizer2000 source directory |
+| `--peptonizer2000_host_path` | `submodules/MassSpecOrganismID/submodules/peptonizer2000` | Patched nested Peptonizer2000 workflow source |
 
 ---
 
@@ -757,11 +865,12 @@ flowchart TD
   B --> C["spectral_files/PXD/run-*.mzML"]
   C --> D["<b>RunAssessor inside fetch_pxd</b>"]
   D --> E["runAssessor metadata"]
-  E --> F["<b>aggregate_results</b> or<br/><b>create_minimal_aggregated_results</b>"]
+  E --> F["<b>aggregate_results</b>"]
   F --> G["results/PXD/PXD_aggregated_results.json"]
 
   H["PRIDE cache + PMC publication text"] --> I["<b>agentic_metadata_extraction</b>"]
   G --> I
+  U["Stored full aggregate<br/>agentic-only mode"] --> I
   I --> J["TechnicalAgent integrated JSON"]
   I --> K["BiologicalAgent integrated JSON"]
   I --> L["ExperimentalDesignAgent integrated JSON"]
@@ -836,7 +945,7 @@ Start with [store/README.md](store/README.md) for the complete store schema, ver
 ### Repository structure
 
 ```
-main.nf                      # Pipeline entrypoint
+main.nf                      # Pipeline entrypoint; five --mode choices
 nextflow.config              # All parameters and process resources
 master.csv                   # Full PRIDE survey master dataset
 subset.csv                   # Analysis subset of master.csv
@@ -847,7 +956,7 @@ src/
   casanovoBolt/              # Retained legacy source; not executed in v3.0.1
   cascadiaBolt/              # Retained legacy source; not executed in v3.0.1
   python/
-    OrganismID.py            # Organism identification orchestrator (de novo + Peptonizer)
+    OrganismID.py            # Retained legacy orchestrator; not used by v3.0.1
     run_agentic_metadata.py  # Standalone agentic extraction + SDRF script
     sdrf_builder.py          # AgenticToSDRF class (SDRF-Proteomics v1.1.0)
     conflictAssessment.py    # SDRF field-level conflict assessment vs PRIDE/user SDRFs
@@ -878,6 +987,9 @@ docs/
   architecture/              # Architecture diagrams and design notes
   guides/                    # How-to guides for pipeline operation
 store/                       # Aggregated results, SDRFs, and agentic outputs (see store/README.md)
+submodules/MassSpecOrganismID/ # Active fetch, organism ID and Peptonizer
+Trackers/ResultsTracker.csv  # Populated-section snapshot for 10,214 PXDs in HAMLETruns
+slurm/v3.0.1/                # Tracker-derived jobs, dependency manifest and submission helper
 ```
 
 ---
@@ -888,18 +1000,26 @@ store/                       # Aggregated results, SDRFs, and agentic outputs (s
 
 **GPU not utilized / wrong GPU assigned** — The local Nextflow executor does not support the `accelerator` directive. GPU assignment is done via `CUDA_VISIBLE_DEVICES` inside each `organism_id` task using `--num_gpus` (default `2`). If you have a different number of GPUs, override with `--num_gpus <N>` on the command line.
 
-**`ThermoRawFileParser not found`** — The `meti_env` conda environment is not activated. Run `conda activate meti_env`.
+**`ThermoRawFileParser not found`** — Verify the executable exists in `meti_env`
+and that `--conda_base`/`--meti_env_path` point at the installation created by setup.
 
 **Exit code 42 on `fetch_pxd`** — The PXD contains no usable RAW files (e.g. DIA-NN output only). This is expected and the PXD is skipped automatically.
 
-**Out of memory during search** — Reduce `memory` for the `search` process in [nextflow.config](nextflow.config):
+**Out of memory during search** — Reduce input files/search complexity or request
+more memory within the scheduler allocation. Reducing the memory request does
+not reduce a search engine's actual memory use. For example, on a sufficiently
+large allocation, override the `search` process in a separate config:
 ```groovy
 withName: search {
     memory = '50 GB'
 }
 ```
 
-**Organism identification times out** — The `organism_id` process has `errorStrategy = 'ignore'`; the pipeline continues without it and falls back to PRIDE metadata for taxid assignment.
+**Organism identification times out** — The default normal-run configuration can
+ignore this stage's failure; update mode terminates instead. Site profiles can
+override error handling. The tracker-based v3.0.1 job config terminates failed
+stages and its postcheck rejects missing required results. Inspect the task log;
+a successful pipeline exit alone is not proof every result section is populated.
 
 **`parallel: command not found`** — Install GNU parallel: `sudo apt install parallel` or `conda install -c conda-forge parallel`.
 
