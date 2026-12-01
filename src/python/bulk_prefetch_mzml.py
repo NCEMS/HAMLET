@@ -41,6 +41,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import List, Optional
 
+import requests
+
 # Reuse the exact fetch/convert/validate logic already used by the real pipeline,
 # rather than re-implementing it (avoids behavior drift between the two).
 _MASSSPEC_SRC = Path(__file__).resolve().parents[2] / "submodules" / "MassSpecOrganismID" / "src"
@@ -49,6 +51,7 @@ sys.path.insert(0, str(_MASSSPEC_SRC))
 from FetchPXD import (  # noqa: E402
     PRIDE_GLOBUS_COLLECTION,
     fetch_pride_project_and_files,
+    load_pride_cache_entries,
     select_raw_file_records,
     write_fetch_inventory,
     mark_fetch_inventory_complete,
@@ -153,15 +156,27 @@ def process_pxd(
     globus_source_collection: str,
     globus_destination_collection: Optional[str],
     globus_destination_base: Optional[str],
+    pride_cache_entries: Optional[dict] = None,
 ) -> dict:
     print(f"\n{'=' * 80}\nProcessing {pxd}\n{'=' * 80}")
     pxd_dir = os.path.join(dest_dir, pxd)
     os.makedirs(pxd_dir, exist_ok=True)
 
-    pride_data = fetch_pride_project_and_files(pxd)
+    metadata_file = os.path.join(pxd_dir, f"{pxd}_PRIDEmetadata.json")
+    try:
+        pride_data = fetch_pride_project_and_files(pxd)
+    except (requests.exceptions.RequestException, RuntimeError) as exc:
+        if os.path.exists(metadata_file):
+            print(f"WARNING: Live PRIDE API call failed for {pxd} ({exc}); falling back to cached {metadata_file}")
+            with open(metadata_file, encoding="utf-8") as handle:
+                pride_data = json.load(handle)
+        elif pride_cache_entries and pxd in pride_cache_entries:
+            print(f"WARNING: Live PRIDE API call failed for {pxd} ({exc}); falling back to bulk pride_survey/pride_cache snapshot (no per-PXD cache yet)")
+            pride_data = pride_cache_entries[pxd]
+        else:
+            raise
     files_info = pride_data["files"]
 
-    metadata_file = os.path.join(pxd_dir, f"{pxd}_PRIDEmetadata.json")
     with open(metadata_file, "w", encoding="utf-8") as handle:
         json.dump(pride_data, handle, indent=2)
 
@@ -253,6 +268,7 @@ def main():
     parser.add_argument("--globus-destination-collection", default=None, help="Globus destination collection UUID (default: local endpoint)")
     parser.add_argument("--globus-destination-base", default=None, help="Globus destination base path (default: --dest-dir)")
     parser.add_argument("--summary-json", default=None, help="Optional path to write a JSON summary of results")
+    parser.add_argument("--pride-cache", default=None, help="Path to a bulk PRIDE projects/all snapshot (e.g. pride_survey/pride_cache) used as a last-resort fallback when the live API fails and no per-PXD metadata cache exists yet")
     args = parser.parse_args()
 
     if args.use_globus and not shutil.which("globus"):
@@ -267,6 +283,12 @@ def main():
     os.makedirs(args.dest_dir, exist_ok=True)
     print(f"Processing {len(pxds)} PXD(s) -> {args.dest_dir}")
     print(f"Download method: {'Globus' if args.use_globus else ('aria2c' if args.use_aria2c else 'wget')}")
+
+    pride_cache_entries = None
+    if args.pride_cache:
+        print(f"Scanning pride_cache snapshot for {len(pxds)} PXD(s): {args.pride_cache}")
+        pride_cache_entries = load_pride_cache_entries(args.pride_cache, set(pxds))
+        print(f"Found {len(pride_cache_entries)}/{len(pxds)} PXD(s) in pride_cache snapshot")
 
     results = []
     for pxd in pxds:
@@ -283,6 +305,7 @@ def main():
                     globus_source_collection=args.globus_source_collection,
                     globus_destination_collection=args.globus_destination_collection,
                     globus_destination_base=args.globus_destination_base,
+                    pride_cache_entries=pride_cache_entries,
                 )
             )
         except Exception as exc:  # noqa: BLE001 - keep going to the next PXD

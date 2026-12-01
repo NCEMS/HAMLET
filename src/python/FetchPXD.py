@@ -915,12 +915,22 @@ def processes_pxds(
         pxd_dir = os.path.join(download_dir, pxd)
         os.makedirs(pxd_dir, exist_ok=True)
 
-        pride_data = fetch_pride_project_and_files(pxd)
+        metadata_file = os.path.join(pxd_dir, f"{pxd}_PRIDEmetadata.json")
+        try:
+            pride_data = fetch_pride_project_and_files(pxd)
+        except (requests.exceptions.RequestException, RuntimeError) as e:
+            if os.path.exists(metadata_file):
+                print(f"WARNING: Live PRIDE API call failed for {pxd} ({e}); falling back to cached {metadata_file}")
+                if logger:
+                    logger.process_error("fetch", f"PRIDE API fetch failed, using cached metadata: {e}", is_fatal=False, details={"pxd": pxd})
+                with open(metadata_file) as mf:
+                    pride_data = json.load(mf)
+            else:
+                raise
         project_info = pride_data['project']
         files_info = pride_data['files']
 
-        # Save project metadata
-        metadata_file = os.path.join(pxd_dir, f"{pxd}_PRIDEmetadata.json")
+        # Save project metadata (no-op when loaded from the cache fallback above)
         with open(metadata_file, 'w') as mf:
             json.dump(pride_data, mf, indent=2)
         print(f"Saved project metadata to {metadata_file}")
