@@ -347,8 +347,8 @@ recognized by the pipeline as already-fetched when later run with
 python src/python/bulk_prefetch_mzml.py \
   --pxd-list assets/pxd_lists/my_batch.txt \
   --dest-dir /scratch/ims86/my_batch \
-  --max-raw-files 25 \
-  --concurrency 10 \
+  --download-concurrency 10 \
+  --conversion-concurrency 10 \
   --use-aria2c \
   --aria2c-threads 4 \
   --summary-json /scratch/ims86/my_batch/summary.json
@@ -357,6 +357,15 @@ python src/python/bulk_prefetch_mzml.py \
 `--pxd-list` is a plain text file, one PXD accession per line (`#`-prefixed
 lines ignored) — it can hold a single PXD or hundreds.
 
+Globus prefetch skips missing or permission-denied source files, records their
+names in `globus_missing_files.json` and the batch summary, and converts files
+that arrived without falling back to wget for skipped files. Incomplete PXDs
+retain an incomplete inventory. Collection access is checked before submission
+and every minute while waiting; access failures cancel the active transfer and
+stop the batch (cancellation failures are reported). Any failed or incomplete PXD makes the batch exit nonzero after
+writing its summary. Reauthenticate with `globus session update psu.edu` when
+the PSU collection requests it, then resume using the same destination directory.
+
 Key arguments:
 
 | Argument | Purpose |
@@ -364,7 +373,9 @@ Key arguments:
 | `--pxd-list` | Text file, one PXD accession per line (`#`-prefixed lines ignored) |
 | `--dest-dir` | Root output dir; populated as `<dest-dir>/<PXD>/*.mzML` |
 | `--max-raw-files` | Optional per-PXD cap on number of RAW files downloaded |
-| `--concurrency` | Files downloaded/converted in parallel per PXD (default: 10) |
+| `--download-concurrency` | Concurrent aria2c/wget downloads per PXD (default: 10); Globus manages its own transfer parallelism |
+| `--conversion-concurrency` | Concurrent RAW-to-mzML conversions per PXD (default: 10); tune to available memory |
+| `--concurrency` | Deprecated alias for `--conversion-concurrency` |
 | `--use-aria2c` / `--use-globus` | Transfer mechanism (aria2c/wget, or Globus) |
 | `--aria2c-threads` | Connections/segments per aria2c download |
 | `--summary-json` | Optional path to write a JSON summary of results |
@@ -405,6 +416,38 @@ python "$HAMLET/src/python/bulk_prefetch_mzml.py" \
 Submit it like any other Slurm job: `sbatch slurm/prefetch_test100_PXD059080.slurm`.
 This single job downloads/converts all 100 listed PXDs sequentially on one
 CPU-only allocation, so GPU nodes stay free for pipeline runs.
+
+#### Reproducing the list-07 batches
+
+The ordered inputs are
+[`full_pipeline_pxds_07_batch01.txt`](assets/pxd_lists/full_pipeline_pxds_07_batch01.txt)
+and [`full_pipeline_pxds_07_batch02.txt`](assets/pxd_lists/full_pipeline_pxds_07_batch02.txt):
+the first and second 100 entries of `Trackers/full_pipeline_pxds_07.csv`.
+These runs omit `--max-raw-files`, so completion requires every selected RAW
+file, not a capped subset.
+
+Initialize the pinned dependencies with `git submodule update --init --recursive`
+and follow the setup instructions above for environments, model, and taxonomy.
+The Globus prefetch submission example is
+[`prefetch_batch07_02_globus.slurm`](slurm/prefetch_batch07_02_globus.slurm)
+(10 CPUs, 64 GB, 48 hours). It uses the PRIDE public collection and PSU ICDS
+destination. Before reusing it, change the checkout, conda, scratch, Slurm
+account/partition, log paths, and destination collection for your installation.
+Create the Slurm log directory before calling `sbatch`. Authenticate with an
+identity accepted by your destination; for PSU, use `globus session update psu.edu`.
+The script checks collection access and uses unbuffered Python output and a
+job-specific summary filename. Resume by submitting it again with the same
+destination; valid converted files are reused.
+
+For each completed PXD, use the full-pipeline example below with that batch's
+destination as `CENTRAL_MZML_DIR`, a unique run directory, and `--mode full`.
+The recent list-07 full runs allocate 10 CPUs, one GPU, 128 GB, and 48 hours.
+For initially incomplete inventories, pass
+`-c "$HAMLET/slurm/batch07_01_remaining_fetch.config"` to Nextflow to allow
+24 hours for fetching and terminate on fetch failure. That configuration is
+[included here](slurm/batch07_01_remaining_fetch.config).
+Local credentials, installed environments, reference data, caches, downloaded
+spectra, and generated results are not supplied by these batch lists or scripts.
 
 ### Step 2: Run the full pipeline against the prefetched data
 

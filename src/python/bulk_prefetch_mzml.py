@@ -7,9 +7,10 @@ Standalone bulk pre-fetch/convert wrapper, decoupled from the Nextflow pipeline.
 Given a list of PXD accessions, this script:
   1. Queries the PRIDE API for each PXD's file manifest.
   2. Selects the .raw files to download (optionally capped per-PXD).
-  3. Downloads files in configurable-size chunks using aria2c (default) or
-     Globus (--use-globus), 10 files "in flight" at a time by default.
-  4. Converts each downloaded .raw file to .mzML via ThermoRawFileParser.
+  3. Downloads files using aria2c/wget with configurable concurrency, or
+      Globus (--use-globus), whose transfer parallelism is service-managed.
+  4. Converts downloaded .raw files to .mzML with separate configurable
+      concurrency via ThermoRawFileParser.
   5. Deletes the .raw file as soon as its .mzML has been validated.
   6. Leaves behind <dest_dir>/<PXD>/*.mzML plus a fetch_inventory.json per PXD,
      in the same format FetchPXD.py produces, so the real pipeline can re-use
@@ -26,7 +27,7 @@ and (optionally) a logged-in `globus` CLI if --use-globus is passed.
 
 Usage:
     python bulk_prefetch_mzml.py --pxd-list pxds.txt --dest-dir /scratch/ims86/spectral_files \
-        --max-raw-files 25 --concurrency 10 --use-aria2c
+        --max-raw-files 25 --download-concurrency 10 --conversion-concurrency 10 --use-aria2c
 
     python bulk_prefetch_mzml.py --pxd-list pxds.txt --dest-dir /scratch/ims86/spectral_files \
         --use-globus
@@ -66,6 +67,7 @@ from FetchPXD import (  # noqa: E402
     download_ftp_file_aria2c,
     download_ftp_file_wget,
     transfer_files_via_globus,
+    GlobusTransferError,
 )
 
 
@@ -88,55 +90,65 @@ def download_and_convert_one(
     use_aria2c: bool,
     aria2c_threads: int,
 ) -> bool:
-    """Download (if needed) one .raw file and convert it to .mzML.
+    """Backward-compatible combined operation using the two independent phases."""
+    return (
+        download_one(file_record, pxd_dir, use_aria2c, aria2c_threads)
+        and convert_one(file_record, pxd_dir)
+    )
 
-    Returns True on success (valid .mzML produced and .raw removed).
-    """
+
+def download_one(
+    file_record: dict,
+    pxd_dir: str,
+    use_aria2c: bool,
+    aria2c_threads: int,
+) -> bool:
+    """Download and size-check one RAW file without converting it."""
     file_name = file_record["file_name"]
-    ftp_url = file_record["ftp_url"]
     outfile_path = os.path.join(pxd_dir, file_name)
-
     try:
-        is_size_valid = False
         size_reason = None
         for attempt in range(1, MAX_SIZE_MISMATCH_RETRIES + 1):
             if not os.path.exists(outfile_path):
                 print(f"[{file_name}] downloading (attempt {attempt}/{MAX_SIZE_MISMATCH_RETRIES})...")
                 if use_aria2c:
-                    download_ftp_file_aria2c(ftp_url, outfile_path, aria2c_threads)
+                    download_ftp_file_aria2c(file_record["ftp_url"], outfile_path, aria2c_threads)
                 else:
-                    download_ftp_file_wget(ftp_url, outfile_path)
+                    download_ftp_file_wget(file_record["ftp_url"], outfile_path)
 
-            is_size_valid, size_reason = verify_download_size(outfile_path, file_record.get("file_size_bytes"))
-            if is_size_valid:
-                break
-
-            # aria2c can report "Download complete" (exit 0) while the remote
-            # connection was cut short under high concurrency, silently
-            # truncating the file. Delete the bad file and re-download from
-            # scratch rather than giving up on the first mismatch.
+            size_valid, size_reason = verify_download_size(
+                outfile_path, file_record.get("file_size_bytes")
+            )
+            if size_valid:
+                return True
             print(f"[{file_name}] WARNING: {size_reason} (attempt {attempt}/{MAX_SIZE_MISMATCH_RETRIES})")
             if os.path.exists(outfile_path):
                 os.remove(outfile_path)
+        print(f"[{file_name}] ERROR: {size_reason}; giving up after {MAX_SIZE_MISMATCH_RETRIES} attempts")
+    except Exception as exc:  # noqa: BLE001 - report and continue with other files
+        print(f"[{file_name}] ERROR: {exc}")
+        traceback.print_exc()
+    return False
 
-        if not is_size_valid:
-            print(f"[{file_name}] ERROR: {size_reason}; giving up after {MAX_SIZE_MISMATCH_RETRIES} attempts")
+
+def convert_one(file_record: dict, pxd_dir: str) -> bool:
+    """Convert, validate, and remove one already-downloaded RAW file."""
+    file_name = file_record["file_name"]
+    raw_path = os.path.join(pxd_dir, file_name)
+    try:
+        if not os.path.isfile(raw_path):
+            print(f"[{file_name}] ERROR: downloaded RAW file is missing")
             return False
-
-        mzml_path = convert_spectral_file_to_mzml(outfile_path)
+        mzml_path = convert_spectral_file_to_mzml(raw_path)
         if not mzml_path or not os.path.exists(mzml_path):
             print(f"[{file_name}] ERROR: conversion failed")
             return False
-
         is_valid, reason = validate_mzml_file(mzml_path)
         if not is_valid:
             print(f"[{file_name}] ERROR: produced mzML failed validation: {reason}")
             os.remove(mzml_path)
             return False
-
-        # Conversion succeeded and was validated; drop the .raw immediately.
-        if os.path.exists(outfile_path):
-            os.remove(outfile_path)
+        os.remove(raw_path)
         print(f"[{file_name}] OK -> {os.path.basename(mzml_path)}")
         return True
     except Exception as exc:  # noqa: BLE001 - report and continue with other files
@@ -157,6 +169,7 @@ def process_pxd(
     globus_destination_collection: Optional[str],
     globus_destination_base: Optional[str],
     pride_cache_entries: Optional[dict] = None,
+    download_concurrency: int = 10,
 ) -> dict:
     print(f"\n{'=' * 80}\nProcessing {pxd}\n{'=' * 80}")
     pxd_dir = os.path.join(dest_dir, pxd)
@@ -219,16 +232,34 @@ def process_pxd(
             globus_source_collection,
             globus_destination_collection,
             globus_destination_base or dest_dir,
+            skip_source_errors=True,
         )
         # After a successful Globus transfer, files are already on disk; only
-        # conversion remains below (download_and_convert_one short-circuits
-        # the download step when the file already exists).
+        # conversion remains below.
+
+    if not use_globus and files_to_fetch:
+        with ThreadPoolExecutor(max_workers=max(1, download_concurrency)) as pool:
+            futures = {
+                pool.submit(download_one, f, pxd_dir, use_aria2c, aria2c_threads): f
+                for f in files_to_fetch
+            }
+            for future in as_completed(futures):
+                future.result()
+
+    skipped_files = [
+        f["file_name"] for f in missing_files
+        if not os.path.isfile(os.path.join(pxd_dir, f["file_name"]))
+    ]
+    missing_files = [
+        f for f in missing_files
+        if os.path.isfile(os.path.join(pxd_dir, f["file_name"]))
+    ]
 
     converted = 0
     failed = 0
     with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
         futures = {
-            pool.submit(download_and_convert_one, f, pxd_dir, use_aria2c, aria2c_threads): f
+            pool.submit(convert_one, f, pxd_dir): f
             for f in missing_files
         }
         for future in as_completed(futures):
@@ -238,8 +269,12 @@ def process_pxd(
                 failed += 1
 
     _, final_mzml = check_existing_mzml_files(pxd_dir)
-    final_valid = sum(1 for m in final_mzml if validate_mzml_file(m)[0])
-    if final_valid >= len(selected_files):
+    final_valid_stems = {
+        raw_file_stem(m) for m in final_mzml if validate_mzml_file(m)[0]
+    }
+    expected_stems = {raw_file_stem(f["file_name"]) for f in selected_files}
+    final_valid = sum(raw_file_stem(f["file_name"]) in final_valid_stems for f in selected_files)
+    if expected_stems <= final_valid_stems:
         mark_fetch_inventory_complete(pxd_dir)
     removed = remove_converted_raw_files(pxd_dir)
 
@@ -252,6 +287,7 @@ def process_pxd(
         "selected": len(selected_files),
         "converted": final_valid,
         "failed": len(selected_files) - final_valid,
+        "missing_files": skipped_files,
     }
 
 
@@ -260,7 +296,9 @@ def main():
     parser.add_argument("--pxd-list", required=True, help="Text file with one PXD accession per line")
     parser.add_argument("--dest-dir", required=True, help="Destination root; populated as <dest-dir>/<PXD>/*.mzML")
     parser.add_argument("--max-raw-files", type=int, default=None, help="Cap on .raw files downloaded per PXD")
-    parser.add_argument("--concurrency", type=int, default=10, help="Number of files downloaded/converted in parallel per PXD (default: 10)")
+    parser.add_argument("--download-concurrency", type=int, default=10, help="Concurrent aria2c/wget downloads per PXD (default: 10; Globus manages its own transfer parallelism)")
+    parser.add_argument("--conversion-concurrency", type=int, default=None, help="Concurrent ThermoRawFileParser conversions per PXD (default: 10)")
+    parser.add_argument("--concurrency", type=int, default=None, help="Deprecated alias for --conversion-concurrency")
     parser.add_argument("--use-aria2c", action="store_true", help="Use aria2c instead of wget for downloads (ignored if --use-globus)")
     parser.add_argument("--aria2c-threads", type=int, default=4, help="Connections/segments per aria2c download")
     parser.add_argument("--use-globus", action="store_true", help="Use Globus transfer instead of aria2c/wget")
@@ -270,6 +308,12 @@ def main():
     parser.add_argument("--summary-json", default=None, help="Optional path to write a JSON summary of results")
     parser.add_argument("--pride-cache", default=None, help="Path to a bulk PRIDE projects/all snapshot (e.g. pride_survey/pride_cache) used as a last-resort fallback when the live API fails and no per-PXD metadata cache exists yet")
     args = parser.parse_args()
+
+    conversion_concurrency = args.conversion_concurrency
+    if conversion_concurrency is None:
+        conversion_concurrency = args.concurrency if args.concurrency is not None else 10
+    if args.download_concurrency < 1 or conversion_concurrency < 1:
+        parser.error("download and conversion concurrency must both be at least 1")
 
     if args.use_globus and not shutil.which("globus"):
         print("ERROR: --use-globus was given but the 'globus' CLI is not on PATH", file=sys.stderr)
@@ -283,6 +327,8 @@ def main():
     os.makedirs(args.dest_dir, exist_ok=True)
     print(f"Processing {len(pxds)} PXD(s) -> {args.dest_dir}")
     print(f"Download method: {'Globus' if args.use_globus else ('aria2c' if args.use_aria2c else 'wget')}")
+    print(f"Download concurrency: {'Globus-managed' if args.use_globus else args.download_concurrency}")
+    print(f"Conversion concurrency: {conversion_concurrency}")
 
     pride_cache_entries = None
     if args.pride_cache:
@@ -300,14 +346,19 @@ def main():
                     max_raw_files=args.max_raw_files,
                     use_aria2c=args.use_aria2c,
                     aria2c_threads=args.aria2c_threads,
-                    concurrency=args.concurrency,
+                    concurrency=conversion_concurrency,
                     use_globus=args.use_globus,
                     globus_source_collection=args.globus_source_collection,
                     globus_destination_collection=args.globus_destination_collection,
                     globus_destination_base=args.globus_destination_base,
                     pride_cache_entries=pride_cache_entries,
+                    download_concurrency=args.download_concurrency,
                 )
             )
+        except GlobusTransferError as exc:
+            print(f"FATAL Globus error processing {pxd}: {exc}", file=sys.stderr, flush=True)
+            results.append({"pxd": pxd, "selected": 0, "converted": 0, "failed": -1, "error": str(exc)})
+            break
         except Exception as exc:  # noqa: BLE001 - keep going to the next PXD
             print(f"ERROR processing {pxd}: {exc}")
             traceback.print_exc()
@@ -321,6 +372,8 @@ def main():
         with open(args.summary_json, "w", encoding="utf-8") as handle:
             json.dump(results, handle, indent=2)
         print(f"\nWrote summary to {args.summary_json}")
+    if any(r["failed"] != 0 for r in results):
+        sys.exit(1)
 
 
 if __name__ == "__main__":
