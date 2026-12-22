@@ -4,6 +4,8 @@
 
 **Source code and documentation:** https://github.com/ianmsitarik/HAMLET *(private — contact authors for access)*
 
+**Downloading results:** See [Globus access instructions](GLOBUS_ACCESS.md).
+
 ---
 
 ## Store layout
